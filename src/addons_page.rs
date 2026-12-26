@@ -4,7 +4,7 @@ use super::preferences::Control;
 use super::*;
 use crate::addons;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_YESNO, MessageBoxW};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// 1 + the action whose shortcut is being waited for; 0: none.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
@@ -20,6 +20,7 @@ fn wait_for(action: Option<usize>) {
 pub(super) fn show(d: &mut Dash, tab: usize) {
     wait_for(None);
     CHOOSING.store(0, Ordering::Relaxed);
+    VERSIONS_OF.store(0, Ordering::Relaxed);
     TAB.store(tab, Ordering::Relaxed);
     if d.settings_open {
         d.toggle_settings();
@@ -100,28 +101,34 @@ const GET: u32 = 992_010;
 const ISOLATE: u32 = 992_020;
 const ISOLATE_END: u32 = 992_030;
 const OLDER: u32 = 992_040;
+/// The page of who made OFFICIAL[n].
+const AUTHOR: u32 = 992_050;
 const FROM_FILE: u32 = 992_060;
 const UNINSTALL: u32 = 992_070;
 const CHOOSE: u32 = 992_080;
 const AUTO: u32 = 992_082;
 const CHECK: u32 = 992_083;
 const UPDATE: u32 = 992_090;
-/// The tab with what "Check for updates" found.
-const UPDATES: usize = 9;
 
-/// What the last check found; `None` while it runs.
+/// What "Check for updates" found, said in the list of official add-ons until the next click.
 static FOUND: std::sync::Mutex<Option<Result<Vec<(&'static str, bool)>, String>>> = std::sync::Mutex::new(None);
 
 fn found() -> std::sync::MutexGuard<'static, Option<Result<Vec<(&'static str, bool)>, String>>> {
     FOUND.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+/// Checks for newer add-ons, after updating `update`.
 fn check(hwnd: HWND, update: Option<&'static str>) {
-    *found() = None;
+    if CHECKING.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let window = hwnd.0 as usize;
     std::thread::spawn(move || {
         let done = update.map_or(Ok(()), addons::update_one).and_then(|_| addons::check_updates());
         *found() = Some(done);
+        CHECKING.store(false, Ordering::Relaxed);
         unsafe {
             let _ = PostMessageW(Some(HWND(window as *mut _)), WM_DASH_REDRAW, WPARAM(0), LPARAM(0));
         }
@@ -159,19 +166,52 @@ fn file_dialog(hwnd: HWND, filter: &str) -> Option<std::path::PathBuf> {
     })
 }
 
+/// 1 + the official add-on whose versions are listed in the page's place; 0: none.
+static VERSIONS_OF: AtomicU32 = AtomicU32::new(0);
+
+/// The checksum of its installed file.
+fn have() -> std::sync::MutexGuard<'static, Option<String>> {
+    static HAVE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    HAVE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lists the versions of OFFICIAL[n].
+pub(super) fn show_versions(n: usize) {
+    VERSIONS_OF.store(n as u32 + 1, Ordering::Relaxed);
+    *have() = addons::checksum(addons::OFFICIAL[n].id);
+}
+
 /// The row of the open tab whose list is shown in the page's place; 0: none.
 static CHOOSING: AtomicU32 = AtomicU32::new(0);
 
-/// The list of a row: its title, what it offers and the id of what is set now.
-fn list_of(id: &str, row: u32) -> Option<(String, Vec<addons::Pick>, String)> {
+/// The list of a row: its title, what it offers and the ids of what is set now.
+fn list_of(id: &str, row: u32) -> Option<(String, Vec<addons::Pick>, Vec<String>)> {
     let settings = addons::widget::manifest(id)?.settings;
     if row == CHOOSE {
         let set = settings.into_iter().find(|s| s.kind == "choose")?;
-        return Some((tr(&set.name), offered(id), addons::store::text(id, &set.key)));
+        return Some((tr(&set.name), offered(id), vec![addons::store::text(id, &set.key)]));
     }
     let set = settings.into_iter().nth(row.checked_sub(SETTING)? as usize)?;
+    if set.kind == "several" {
+        return Some((tr(&set.name), addons::choices(id), several(id, &set.key)));
+    }
     let now = addons::setting(id, &set.key, set.default);
-    Some((tr(&set.name), values_of(&set)?, now.to_string()))
+    Some((tr(&set.name), values_of(&set)?, vec![now.to_string()]))
+}
+
+/// The ids a `several` setting holds.
+fn several(id: &str, key: &str) -> Vec<String> {
+    addons::store::text(id, key).split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect()
+}
+
+/// `now` with `id` in it, or without it when it was; the last one stays.
+fn with_or_without(mut now: Vec<String>, id: &str) -> Vec<String> {
+    match now.iter().position(|n| n == id) {
+        Some(_) if now.len() == 1 => {}
+        Some(at) => drop(now.remove(at)),
+        None => now.push(id.to_owned()),
+    }
+    now
 }
 
 /// What a `cycle` or `wheel` setting can be set to.
@@ -238,6 +278,67 @@ impl Dash {
         Some(out)
     }
 
+    /// The versions of the official add-on `id`, the newest first; `back` is the button that closes it.
+    fn draw_versions(&mut self, b: &mut Buffer, area: RECT, id: &str, back: u32) {
+        let s = self.s;
+        let px = |v: f32| (v * s).round() as i32;
+        let t = self.theme;
+        let line = DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS;
+        let label = self.fonts.get(px(13.0), 600, Face::Text);
+        let big = self.fonts.get(px(15.0), 600, Face::Text);
+        let small = self.fonts.get(px(12.0), 400, Face::Text);
+        let icon = self.fonts.get(px(17.0), 400, Face::Icons);
+        let Some((glyph, name, _)) = addons::about(id) else { return };
+        let r = rect(area.left, area.top, px(34.0), px(34.0));
+        b.rrect(r.left as f32, r.top as f32, 34.0 * s, 34.0 * s, 9.0 * s, if self.hover == Some(back) { t.button_hover } else { t.button }, 1.0);
+        b.text("\u{E72B}", self.fonts.get(px(14.0), 400, Face::Icons), t.text, r, DT_CENTER | line);
+        self.hits.add(r, back);
+        let tx = r.right + px(12.0);
+        b.text(&format!("{name} \u{00B7} {}", tr("Older versions")), label, t.text, rect(tx, area.top - px(2.0), area.right - tx, px(19.0)), DT_LEFT | line);
+        b.text(&tr("An older version stays as it is until you install the newest one."), small, t.dim, rect(tx, area.top + px(17.0), area.right - tx, px(19.0)), DT_LEFT | line);
+
+        let older = addons::older(id);
+        let have = have().clone();
+        let is = |sha: &str| have.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(sha));
+        // One that is none of the older ones is the newest.
+        let newest = have.is_some() && !older.iter().any(|o| is(o.1));
+        let mut versions = vec![(crate::install::version_label(), tr("Made for this BatteryHub"), newest)];
+        versions.extend(older.iter().map(|o| (o.0.to_owned(), trf("Came with BatteryHub {version}", &[("version", o.0)]), is(o.1))));
+        let (mut y, row) = (area.top + px(50.0), px(60.0));
+        for (n, (version, about, installed)) in versions.into_iter().enumerate() {
+            if y + row > area.bottom {
+                break;
+            }
+            let id = VERSION + n as u32;
+            let fill = if installed { crate::gui::mix(t.panel, t.accent, 0.16) } else { crate::gui::mix(t.panel, t.text, 0.025) };
+            b.card(area.left as f32, y as f32, (area.right - area.left) as f32, row as f32, 12.0 * s, fill, if installed { t.accent } else { t.stroke });
+            let tile = rect(area.left + px(12.0), y + px(12.0), px(36.0), px(36.0));
+            b.rrect(tile.left as f32, tile.top as f32, 36.0 * s, 36.0 * s, 10.0 * s, if n == 0 { t.accent } else { t.button }, 1.0);
+            b.text(if n == 0 { &glyph } else { "\u{E81C}" }, icon, if n == 0 { t.bg } else { t.dim }, tile, DT_CENTER | line);
+            let text = if installed { tr("Installed") } else { tr("Install") };
+            let kw = (b.measure(&text, label).cx + px(28.0)).max(px(110.0));
+            let right = rect(area.right - px(16.0) - kw, y + px(14.0), kw, px(32.0));
+            if installed {
+                b.text(&format!("\u{2713} {text}"), label, t.accent, right, DT_RIGHT | line);
+            } else {
+                b.rrect(right.left as f32, right.top as f32, kw as f32, 32.0 * s, 9.0 * s, if self.hover == Some(id) { t.button_hover } else { t.button }, 1.0);
+                b.text(&text, label, t.text, right, DT_CENTER | line);
+                self.hits.add(right, id);
+            }
+            let x = tile.right + px(14.0);
+            b.text(&version, big, t.text, rect(x, y + px(9.0), right.left - x, px(22.0)), DT_LEFT | line);
+            if n == 0 {
+                let chip = tr("Newest");
+                let at = x + b.measure(&version, big).cx + px(10.0);
+                let cw = b.measure(&chip, small).cx + px(16.0);
+                b.rrect(at as f32, (y + px(11.0)) as f32, cw as f32, 19.0 * s, 9.5 * s, crate::gui::mix(t.panel, t.accent, 0.3), 1.0);
+                b.text(&chip, small, t.accent, rect(at, y + px(11.0), cw, px(19.0)), DT_CENTER | line);
+            }
+            b.text(&about, small, t.dim, rect(x, y + px(31.0), right.left - x, px(19.0)), DT_LEFT | line);
+            y += row + px(8.0);
+        }
+    }
+
     fn show_scrolled(&mut self, b: &mut Buffer, area: RECT, out: Buffer, total: i32) {
         let h = area.bottom - area.top;
         b.draw_part(&out, (0, 0), rect(area.left, area.top, area.right - area.left, h), 1.0);
@@ -276,6 +377,10 @@ impl Dash {
                 let control = match set.kind.as_str() {
                     "choose" => Control::Value(chosen_name(id)),
                     "toggle" => Control::Switch(addons::option(id, &set.key, set.default != 0)),
+                    "several" => {
+                        let now = several(id, &set.key);
+                        Control::Value(addons::choices(id).into_iter().filter(|c| now.contains(&c.id)).map(|c| c.name).collect::<Vec<_>>().join(", "))
+                    }
                     "cycle" => Control::Value(set.shown(addons::setting(id, &set.key, set.default))),
                     _ => Control::Value(key_name(addons::scroll_choice(id, &set.key, set.default))),
                 };
@@ -555,9 +660,11 @@ const TAB_LEFT: u32 = 994_300;
 const TAB_RIGHT: u32 = 994_301;
 const LOG: u32 = 994_302;
 const TRANSLATE: u32 = 994_303;
+/// The versions of an add-on, the newest first.
+const VERSION: u32 = 994_400;
 const END: u32 = 995_000;
 // A click on a tab went to the choices once: the ranges must not overlap.
-const _: () = assert!(BIND < PICK && PICK < TABS && TABS < TAB_LEFT && TAB_LEFT < TAB_RIGHT && TAB_RIGHT < LOG && LOG < TRANSLATE && TRANSLATE < END);
+const _: () = assert!(BIND < PICK && PICK < TABS && TABS < TAB_LEFT && TAB_LEFT < TAB_RIGHT && TAB_RIGHT < LOG && LOG < TRANSLATE && TRANSLATE < VERSION && VERSION < END);
 const PASTE: u32 = 992_321;
 const ADD_LINK: u32 = 992_322;
 const ADD_FILE: u32 = 992_323;
@@ -685,25 +792,11 @@ fn put(hwnd: HWND, o: &addons::Official, bytes: &[u8], older: Option<&str>) {
     }
 }
 
-/// The versions in a menu at the mouse.
-fn chosen_version(hwnd: HWND, list: &[(&'static str, &'static str)]) -> Option<(&'static str, &'static str)> {
-    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_STRING, TPM_RETURNCMD, TrackPopupMenu};
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for (n, (version, _)) in list.iter().enumerate() {
-            let _ = AppendMenuW(menu, MF_STRING, n + 1, &windows::core::HSTRING::from(*version));
-        }
-        let mut at = windows::Win32::Foundation::POINT::default();
-        let _ = GetCursorPos(&mut at);
-        let n = TrackPopupMenu(menu, TPM_RETURNCMD, at.x, at.y, None, hwnd, None).0 as usize;
-        let _ = DestroyMenu(menu);
-        list.get(n.checked_sub(1)?).copied()
-    }
-}
-
 /// A click on the page. Not under the dashboard's lock: a question box runs messages of its own.
 pub(super) fn click(hwnd: HWND, id: u32) {
     let choosing = CHOOSING.swap(0, Ordering::Relaxed);
+    let versions_of = VERSIONS_OF.swap(0, Ordering::Relaxed);
+    *found() = None;
     // The same row again (the list's back arrow) closes its list.
     let choose = |row: u32| CHOOSING.store(if choosing == row { 0 } else { row }, Ordering::Relaxed);
     match id {
@@ -716,9 +809,14 @@ pub(super) fn click(hwnd: HWND, id: u32) {
                         kept(addons::store::set(&id, &setting, &value));
                     }
                 } else if let Some(set) = addons::widget::manifest(&id).and_then(|m| m.settings.into_iter().nth((choosing - SETTING) as usize))
-                    && let Ok(v) = value.parse()
                 {
-                    kept(addons::set_setting(&id, &set.key, v));
+                    if set.kind == "several" {
+                        kept(addons::store::set(&id, &set.key, &with_or_without(several(&id, &set.key), &value).join(",")));
+                        // The list stays open: there may be more to choose.
+                        CHOOSING.store(choosing, Ordering::Relaxed);
+                    } else if let Ok(v) = value.parse() {
+                        kept(addons::set_setting(&id, &set.key, v));
+                    }
                     // What it changed can change where its widgets stand.
                     with(|d| d.prefs.ask_again());
                 }
@@ -793,7 +891,7 @@ pub(super) fn click(hwnd: HWND, id: u32) {
             {
                 match set.kind.as_str() {
                     "toggle" => kept(addons::set_option(&id, &set.key, !addons::option(&id, &set.key, set.default != 0))),
-                    "cycle" | "wheel" => choose(i),
+                    "cycle" | "wheel" | "several" => choose(i),
                     _ => {}
                 }
                 // What it changed can change where its widgets stand.
@@ -828,12 +926,7 @@ pub(super) fn click(hwnd: HWND, id: u32) {
         }
         CHOOSE => choose(CHOOSE),
         AUTO => addons::set_auto_update(!addons::auto_update()),
-        CHECK => {
-            wait_for(None);
-            TAB.store(UPDATES, Ordering::Relaxed);
-            with(|d| d.prefs = Default::default());
-            check(hwnd, None);
-        }
+        CHECK => check(hwnd, None),
         i if (UPDATE..UPDATE + addons::OFFICIAL.len() as u32).contains(&i) => check(hwnd, Some(addons::OFFICIAL[(i - UPDATE) as usize].id)),
         i if (FROM_FILE..FROM_FILE + addons::OFFICIAL.len() as u32).contains(&i) => {
             let o = &addons::OFFICIAL[(i - FROM_FILE) as usize];
@@ -841,13 +934,35 @@ pub(super) fn click(hwnd: HWND, id: u32) {
                 put_file(hwnd, o, &path);
             }
         }
+        i if (AUTHOR..AUTHOR + addons::OFFICIAL.len() as u32).contains(&i) => {
+            if let Some((_, page)) = addons::OFFICIAL[(i - AUTHOR) as usize].by {
+                addons::open("explorer.exe", std::path::Path::new(page));
+            }
+        }
         i if (OLDER..OLDER + addons::OFFICIAL.len() as u32).contains(&i) => {
-            let o = &addons::OFFICIAL[(i - OLDER) as usize];
-            if let Some(chosen) = chosen_version(hwnd, &addons::older(o.id)) {
-                match addons::download_older(o.id, chosen) {
-                    Ok(bytes) => put(hwnd, o, &bytes, Some(chosen.0)),
-                    Err(e) => failed(hwnd, &e),
+            // The button opens the list, the arrow in the list closes it.
+            if versions_of != i - OLDER + 1 {
+                show_versions((i - OLDER) as usize);
+            }
+        }
+        i if (VERSION..END).contains(&i) => {
+            if let Some(o) = (versions_of as usize).checked_sub(1).and_then(|n| addons::OFFICIAL.get(n)) {
+                VERSIONS_OF.store(versions_of, Ordering::Relaxed);
+                match (i - VERSION).checked_sub(1) {
+                    None => match addons::download(o.id) {
+                        Ok(bytes) => put(hwnd, o, &bytes, None),
+                        Err(e) => failed(hwnd, &e),
+                    },
+                    Some(n) => {
+                        if let Some(&chosen) = addons::older(o.id).get(n as usize) {
+                            match addons::download_older(o.id, chosen) {
+                                Ok(bytes) => put(hwnd, o, &bytes, Some(chosen.0)),
+                                Err(e) => failed(hwnd, &e),
+                            }
+                        }
+                    }
                 }
+                *have() = addons::checksum(o.id);
             }
         }
         i if (UNINSTALL..UNINSTALL + addons::OFFICIAL.len() as u32).contains(&i) => {
@@ -916,7 +1031,7 @@ fn batteryhub_warning() -> &'static str {
 }
 
 fn remove_question() -> &'static str {
-    n_("Uninstall this add-on? Its folder goes to the Recycle Bin.")
+    n_("Uninstall this add-on? Its folder goes to the Recycle Bin. The devices it reads are deleted from BatteryHub, with their names and battery history.")
 }
 
 impl Dash {
@@ -947,11 +1062,10 @@ impl Dash {
         }
 
         let mut y = inner.top + px(48.0);
-        let bw = px(130.0);
         let row = px(54.0);
         let mut tab = TAB.load(Ordering::Relaxed);
         let of = addon_of(tab);
-        if tab != UPDATES && tab != UNOFFICIAL && of.is_none() {
+        if tab != UNOFFICIAL && of.is_none() {
             tab = 0;
         }
         self.draw_tabs(b, RECT { top: y, ..inner }, tab);
@@ -981,8 +1095,8 @@ impl Dash {
             self.hits.add(field, PASTE);
             y += h + px(10.0);
             // How they work, and how one becomes official.
-            b.text(&tr("Every unofficial add-on was not tested by the creators of BatteryHub and may contain malicious software. It talks to BatteryHub through a pipe: it is a program of its own. Only the official add-ons are loaded straight into BatteryHub's process, to use less of your PC. If you would like your add-on to become an official one, ask for it on Discord."), small, t.dim, rect(inner.left + px(6.0), y, inner.right - inner.left - px(12.0), px(48.0)), DT_LEFT | DT_WORDBREAK);
-            y += px(58.0);
+            b.text(&tr("Every unofficial add-on was not tested by the creators of BatteryHub and may contain malicious software. It talks to BatteryHub through a pipe: it is a program of its own. Only the official add-ons are loaded straight into BatteryHub's process, to use less of your PC. If you would like your add-on to become an official one, ask for it on Discord."), small, t.dim, rect(inner.left + px(6.0), y, inner.right - inner.left - px(12.0), px(74.0)), DT_LEFT | DT_WORDBREAK);
+            y += px(82.0);
             let entries = addons::unofficial::entries();
             if entries.is_empty() {
                 b.text(&tr("No unofficial add-ons yet. \"How to make one\" says how they are built."), small, t.dim, rect(inner.left + px(6.0), y, inner.right - inner.left, px(24.0)), DT_LEFT | line);
@@ -1024,37 +1138,6 @@ impl Dash {
             }
             return;
         }
-        if tab == UPDATES {
-            let what = found().clone();
-            match what {
-                None => b.text(&tr("Checking for updates..."), label, t.dim, rect(inner.left + px(4.0), y, inner.right - inner.left, px(30.0)), DT_LEFT | line),
-                Some(Err(e)) => {
-                    b.text(&tr("Could not check for updates."), label, t.text, rect(inner.left + px(4.0), y, inner.right - inner.left, px(30.0)), DT_LEFT | line);
-                    b.text(&e, small, t.dim, rect(inner.left + px(4.0), y + px(28.0), inner.right - inner.left, px(24.0)), DT_LEFT | line);
-                }
-                Some(Ok(all)) => {
-                    for (id, newer) in all {
-                        let Some(n) = addons::OFFICIAL.iter().position(|o| o.id == id) else { continue };
-                        let o = &addons::OFFICIAL[n];
-                        let r = rect(inner.left, y, inner.right - inner.left, row);
-                        b.card(r.left as f32, r.top as f32, (r.right - r.left) as f32, row as f32, 12.0 * s, crate::gui::mix(t.panel, t.text, 0.025), t.stroke);
-                        b.text(o.glyph, icon, t.accent, rect(r.left + px(12.0), y, px(30.0), row), DT_CENTER | line);
-                        let tx = r.left + px(54.0);
-                        b.text(&tr(o.name), label, t.text, rect(tx, y + px(7.0), px(400.0), px(20.0)), DT_LEFT | line);
-                        b.text(&tr(if newer { n_("A new version is available") } else { n_("Up to date") }), small, if newer { t.accent } else { t.dim }, rect(tx, y + px(27.0), px(400.0), px(20.0)), DT_LEFT | line);
-                        if newer {
-                            let br = rect(r.right - px(16.0) - bw, y + (row - px(32.0)) / 2, bw, px(32.0));
-                            let id = UPDATE + n as u32;
-                            b.rrect(br.left as f32, br.top as f32, bw as f32, 32.0 * s, 9.0 * s, t.accent, if self.hover == Some(id) { 0.85 } else { 1.0 });
-                            b.text(&tr("Update"), label, t.bg, br, DT_CENTER | line);
-                            self.hits.add(br, id);
-                        }
-                        y += row + px(6.0);
-                    }
-                }
-            }
-            return;
-        }
         if let Some(id) = of {
             let row = CHOOSING.load(Ordering::Relaxed);
             if let Some((title, list, now)) = list_of(&id, row) {
@@ -1074,7 +1157,7 @@ impl Dash {
                         break;
                     }
                     let id = PICK + k as u32;
-                    let chosen = *value == now;
+                    let chosen = now.contains(value);
                     let fill = if chosen { crate::gui::mix(t.panel, t.accent, 0.16) } else if self.hover == Some(id) { t.button_hover } else { crate::gui::mix(t.panel, t.text, 0.025) };
                     b.card(cx as f32, cy as f32, cw as f32, item_h as f32, 12.0 * s, fill, if chosen { t.accent } else { t.stroke });
                     let mut x = cx + px(18.0);
@@ -1115,27 +1198,50 @@ impl Dash {
             d.hits.add(br, id);
             br.left - px(8.0)
         };
+        if let Some((n, o)) = (VERSIONS_OF.load(Ordering::Relaxed) as usize).checked_sub(1).and_then(|n| Some((n, addons::OFFICIAL.get(n)?))) {
+            self.draw_versions(b, RECT { top: y, ..inner }, o.id, OLDER + n as u32);
+            return;
+        }
+        let checking = CHECKING.load(Ordering::Relaxed);
+        let last = found().clone();
         for (n, o) in addons::OFFICIAL.iter().enumerate() {
             let r = rect(inner.left, y, inner.right - inner.left, row);
             b.card(r.left as f32, r.top as f32, (r.right - r.left) as f32, row as f32, 12.0 * s, crate::gui::mix(t.panel, t.text, 0.025), t.stroke);
             let Some((glyph, name, description)) = addons::about(o.id) else { continue };
             b.text(&glyph, icon, t.accent, rect(r.left + px(12.0), y, px(30.0), row), DT_CENTER | line);
             let tx = r.left + px(54.0);
+            let newer = last.as_ref().and_then(|f| f.as_ref().ok()?.iter().find(|(id, _)| *id == o.id)).map(|f| f.1).filter(|_| addons::installed(o.id));
             let free = if addons::installed(o.id) {
                 let left = toggle(self, b, r.right, y, addons::is_on(o.id), GET + n as u32) - px(14.0);
-                button(self, b, left, y, &tr("Uninstall"), UNINSTALL + n as u32, false)
+                let left = button(self, b, left, y, &tr("Uninstall"), UNINSTALL + n as u32, false);
+                if newer == Some(true) { button(self, b, left, y, &tr("Update"), UPDATE + n as u32, true) } else { left }
             } else {
                 let left = button(self, b, r.right - px(16.0), y, &tr("Install"), GET + n as u32, true);
                 if addons::asset(o.id).is_some() { button(self, b, left, y, &tr("From a file..."), FROM_FILE + n as u32, false) } else { left }
             };
             let free = if addons::older(o.id).is_empty() { free } else { button(self, b, free, y, &tr("Older versions"), OLDER + n as u32, false) };
             b.text(&name, label, t.text, rect(tx, y + px(7.0), free - tx, px(20.0)), DT_LEFT | line);
+            if let Some((who, _)) = o.by {
+                let (id, by, ax) = (AUTHOR + n as u32, trf("by {name}", &[("name", who)]), tx + b.measure(&name, label).cx + px(8.0));
+                let ar = rect(ax, y + px(7.0), b.measure(&by, small).cx.min(free - ax), px(20.0));
+                b.text(&by, small, if self.hover == Some(id) { t.text } else { t.accent }, ar, DT_LEFT | line);
+                self.hits.add(ar, id);
+            }
             let fault = addons::journal::fault(o.id).filter(|_| addons::installed(o.id));
-            b.text(&fault.as_ref().map_or(description, |f| f.text()), small, if fault.is_some() { t.red } else { t.dim }, rect(tx, y + px(27.0), free - tx, px(20.0)), DT_LEFT | line);
+            let (below, color) = match (fault, newer) {
+                (Some(f), _) => (f.text(), t.red),
+                (_, Some(true)) => (tr("A new version is available"), t.accent),
+                (_, Some(false)) => (tr("Up to date"), t.accent),
+                _ => (description, t.dim),
+            };
+            b.text(&below, small, color, rect(tx, y + px(27.0), free - tx, px(20.0)), DT_LEFT | line);
             y += row + px(6.0);
         }
+        if let Some(Err(e)) = &last {
+            b.text(&format!("{} {e}", tr("Could not check for updates.")), small, t.red, rect(inner.left + px(4.0), y + px(42.0), inner.right - inner.left - px(4.0), px(24.0)), DT_LEFT | line);
+        }
         {
-            let check = tr("Check for updates");
+            let check = tr(if checking { n_("Checking for updates...") } else { n_("Check for updates") });
             let kw = b.measure(&check, label).cx + px(28.0);
             let br = rect(inner.right - kw, y + px(4.0), kw, px(32.0));
             b.rrect(br.left as f32, br.top as f32, kw as f32, 32.0 * s, 9.0 * s, if self.hover == Some(CHECK) { t.button_hover } else { t.button }, 1.0);
@@ -1175,6 +1281,10 @@ mod shortcut_tests {
         assert_eq!(of("cycle").map(|l| l[1..].to_vec()), Some(vec![("30".into(), "30 FPS".into()), ("60".into(), "60 FPS".into())]));
         assert_eq!(of("wheel").map(|l| (l.len(), l[1].clone())), Some((4, ("1".into(), "Ctrl".into()))));
         assert_eq!(of("toggle"), None);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(with_or_without(ids(&["a"]), "b"), ["a", "b"]);
+        assert_eq!(with_or_without(ids(&["a", "b"]), "a"), ["b"]);
+        assert_eq!(with_or_without(ids(&["b"]), "b"), ["b"]);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::Power::{CM_POWER_DATA, PowerDeviceD0};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::GetSystemTimes;
+use crate::disks::Drive;
 use windows::core::w;
 
 use crate::sdi::DevSet;
@@ -49,8 +50,8 @@ pub struct Sample {
     pub gpu_temp: Option<i32>,
     /// How long, bytes down and up.
     pub net: Option<(Duration, (u64, u64))>,
-    /// How busy the busiest disk is, in percent.
-    pub disk: Option<i32>,
+    /// How busy each disk is, in percent.
+    pub disks: Vec<(Drive, i32)>,
 }
 
 /// What is read, and what is remembered between two reads.
@@ -64,6 +65,9 @@ pub struct Reader {
     card_temp: GpuTemperature,
     net_prev: Option<(NetworkCounters, Instant)>,
     disk: Option<Counter>,
+    /// The disks as they were when one last came or went.
+    pub drives: Vec<Drive>,
+    counted: Vec<u32>,
 }
 
 impl Reader {
@@ -121,7 +125,12 @@ impl Reader {
             self.net_prev = None;
         }
         if want.disk {
-            out.disk = self.disk.as_ref().and_then(|c| busiest_disk(&c.read()));
+            let busy = self.disk.as_ref().map(|c| disks(&c.read())).unwrap_or_default();
+            let now: Vec<u32> = busy.iter().map(|b| b.0).collect();
+            if now != self.counted {
+                (self.drives, self.counted) = (crate::disks::look(), now);
+            }
+            out.disks = self.drives.iter().filter_map(|d| Some((d.clone(), busy.iter().find(|b| b.0 == d.number)?.1))).collect();
         } else {
             self.disk = None;
         }
@@ -161,10 +170,12 @@ fn utility(values: &[(String, f64)]) -> Option<i32> {
     values.first().filter(|v| v.1.is_finite()).map(|v| (v.1.round() as i32).clamp(0, 100))
 }
 
-/// From how idle each disk is, how busy the busiest one is, as Task Manager's "active time" (#1307).
-fn busiest_disk(idle: &[(String, f64)]) -> Option<i32> {
-    let least = idle.iter().filter(|(disk, v)| disk != "_Total" && v.is_finite()).map(|v| v.1).reduce(f64::min)?;
-    Some((100.0 - least).round().clamp(0.0, 100.0) as i32)
+/// From how idle each disk is ("1 D: E:", or "1" without a letter), how busy it is, as Task Manager's
+/// "active time" (#1307), by Windows' number of it.
+fn disks(idle: &[(String, f64)]) -> Vec<(u32, i32)> {
+    let mut all: Vec<(u32, i32)> = idle.iter().filter(|d| d.1.is_finite()).filter_map(|(disk, v)| Some((disk.split(' ').next()?.parse().ok()?, (100.0 - v).round().clamp(0.0, 100.0) as i32))).collect();
+    all.sort();
+    all
 }
 
 fn filetime(t: &FILETIME) -> u64 {
@@ -507,11 +518,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_busiest_disk_is_the_one_shown() {
+    fn each_disk_goes_by_its_number() {
         let idle = |v: &[(&str, f64)]| v.iter().map(|(n, v)| (n.to_string(), *v)).collect::<Vec<_>>();
-        assert_eq!(busiest_disk(&idle(&[("0 C:", 98.0), ("1 D:", 12.4), ("_Total", 55.0)])), Some(88));
-        assert_eq!(busiest_disk(&idle(&[("0 C:", 100.7)])), Some(0));
-        assert_eq!(busiest_disk(&[]), None);
+        assert_eq!(disks(&idle(&[("1 D: E:", 12.4), ("0 C:", 100.7), ("2", 50.0), ("_Total", 55.0)])), [(0, 0), (1, 88), (2, 50)]);
+        assert!(disks(&[]).is_empty());
     }
 
     #[test]

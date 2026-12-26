@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 /// A setting of the add-on, as BatteryHub's settings show it: `toggle` (on / off), `cycle` (one
-/// of `values`, chosen from a list), `choose` (one of what the add-on found: `choices.txt`) or `wheel`
+/// of `values`, chosen from a list), `choose` (one of what the add-on found: `choices.txt`), `several` (some of it) or `wheel`
 /// (the key held while turning the wheel: off, Ctrl, Shift, Alt). `key` is the name it is saved
 /// under; the add-on reads it from there.
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -142,9 +142,14 @@ pub fn check(id: &str) -> Result<Manifest, Fault> {
     look(id, Clone::clone)
 }
 
+/// The widget of the manifest that `key` is of: `load#2` is another reading in the widget `load`.
+pub fn base(key: &str) -> &str {
+    key.split_once('#').map_or(key, |k| k.0)
+}
+
 /// The add-on that has the widget `key` wants it shown (its own switch for it), or it has none.
 pub fn wanted(key: &str) -> bool {
-    super::ids().iter().all(|id| look(id, |m| m.as_ref().map_or(true, |m| m.widgets.iter().filter(|w| w.key == key).all(|w| w.wanted(id)))))
+    super::ids().iter().all(|id| look(id, |m| m.as_ref().map_or(true, |m| m.widgets.iter().filter(|w| w.key == base(key)).all(|w| w.wanted(id)))))
 }
 
 pub fn manifest(id: &str) -> Option<Manifest> {
@@ -186,7 +191,7 @@ pub fn of_a_program(id: &str, text: &str) -> Result<Manifest, Fault> {
 
 /// The add-on that has the widget `key` of "My taskbar" in its manifest.
 pub fn owner(key: &str) -> Option<String> {
-    super::ids().into_iter().find(|id| look(id, |m| m.as_ref().is_ok_and(|m| m.widgets.iter().any(|w| w.key == key && w.key != "addons"))))
+    super::ids().into_iter().find(|id| look(id, |m| m.as_ref().is_ok_and(|m| m.widgets.iter().any(|w| w.key == base(key) && w.key != "addons"))))
 }
 
 /// The questions answered with yes; a fault when one is left out or is neither yes nor no.
@@ -329,8 +334,8 @@ mod tests {
     fn the_guide_s_examples_are_whole_manifests() {
         let guide = include_str!("../../docs/ADDONS.md");
         let whole: Vec<&str> = guide.split("```json").skip(1).filter_map(|t| t.split("```").next()).filter(|t| t.contains("\"run\"")).collect();
-        assert_eq!(whole.len(), 3);
-        for example in whole {
+        assert_eq!(whole.len(), 5);
+        for example in whole.into_iter().chain([include_str!("../../addons/examples/logitech-g-pro-2-lightspeed/addon.json")]) {
             assert_eq!(of_a_program("example", example).err(), None, "{example}");
         }
         for q in QUESTIONS {

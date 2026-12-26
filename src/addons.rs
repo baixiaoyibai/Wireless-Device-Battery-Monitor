@@ -17,16 +17,19 @@ pub struct Official {
     pub glyph: &'static str,
     /// What its file is called: BatteryHub-<file>-Addon-x64.dll.
     file: &'static str,
+    /// Who made it and their page, when it is not the project's own work.
+    pub by: Option<(&'static str, &'static str)>,
     /// SHA-256 of the add-on as it was built together with this BatteryHub (the build sets these).
     built_with: Option<&'static str>,
     /// The switches it had as a part of BatteryHub, before 3.0: whoever had one on gets the add-on.
     was: &'static [&'static str],
 }
 
-pub const OFFICIAL: [Official; 3] = [
-    Official { id: "components", name: n_("Components"), description: n_("CPU, GPU, RAM, temperatures and network speed on the taskbar"), glyph: "\u{E950}", file: "Components", built_with: option_env!("BH_ADDON_SHA_COMPONENTS"), was: &["SystemStats", "CpuTemperature", "GpuTemperature", "NetworkSpeed"] },
-    Official { id: "music", name: n_("Music"), description: n_("What is playing, with the player's buttons"), glyph: "\u{E8D6}", file: "Music", built_with: option_env!("BH_ADDON_SHA_MUSIC"), was: &["MusicWidget"] },
-    Official { id: "microphone", name: n_("Microphone"), description: n_("Your microphone on the taskbar: a click mutes and unmutes it"), glyph: "\u{E720}", file: "Microphone", built_with: option_env!("BH_ADDON_SHA_MICROPHONE"), was: &[] },
+pub const OFFICIAL: [Official; 4] = [
+    Official { id: "components", name: n_("Components"), description: n_("CPU, GPU, RAM, temperatures and network speed on the taskbar"), glyph: "\u{E950}", file: "Components", built_with: option_env!("BH_ADDON_SHA_COMPONENTS"), by: None, was: &["SystemStats", "CpuTemperature", "GpuTemperature", "NetworkSpeed"] },
+    Official { id: "music", name: n_("Music"), description: n_("What is playing, with the player's buttons"), glyph: "\u{E8D6}", file: "Music", built_with: option_env!("BH_ADDON_SHA_MUSIC"), by: None, was: &["MusicWidget"] },
+    Official { id: "microphone", name: n_("Microphone"), description: n_("Your microphone on the taskbar: a click mutes and unmutes it"), glyph: "\u{E720}", file: "Microphone", built_with: option_env!("BH_ADDON_SHA_MICROPHONE"), by: None, was: &[] },
+    Official { id: "ping", name: n_("Ping"), description: n_("Ping of your servers, with a bar for every answer"), glyph: "\u{E9D9}", file: "Ping", built_with: option_env!("BH_ADDON_SHA_PING"), by: Some(("KimberlyWay", "https://github.com/KimberlyWay")), was: &[] },
 ];
 
 fn official(id: &str) -> Option<&'static Official> {
@@ -56,9 +59,16 @@ pub fn installed(id: &str) -> bool {
     program(id).is_file()
 }
 
-/// Changes when the add-on's file does: a running add-on is then started again.
+/// The checksum of the installed file of the official add-on `id`.
+pub fn checksum(id: &str) -> Option<String> {
+    crate::update::sha256_hex(&std::fs::read(program(id)).ok()?).ok()
+}
+
+/// Changes when the add-on's file does, or when the user adds one that is not BatteryHub's again: a
+/// running add-on is then started again.
 pub fn stamp(id: &str) -> u64 {
-    let changed = std::fs::metadata(program(id)).and_then(|m| m.modified()).ok();
+    let file = if official(id).is_some() { program(id) } else { unofficial::pin_file(id) };
+    let changed = std::fs::metadata(file).and_then(|m| m.modified()).ok();
     changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
 }
 
@@ -694,7 +704,7 @@ mod tests {
                 }
             }
         }
-        let mut theirs: Vec<String> = ["lyrics", "spotify", "lrclib", "pawnio", "sysmon", "cputemp", "fahrenheit", "speedtest"].map(String::from).into();
+        let mut theirs: Vec<String> = ["lyrics", "spotify", "lrclib", "pawnio", "sysmon", "cputemp", "fahrenheit", "speedtest", "temperature", "album", "gpu"].map(String::from).into();
         for o in &OFFICIAL {
             theirs.extend([format!("\"{}\"", o.id), format!("addon:{}", o.id), format!("batteryhub-{}-addon", o.file.to_lowercase())]);
             theirs.extend(o.was.iter().map(|w| format!("\"{}\"", w.to_lowercase())));
@@ -719,12 +729,15 @@ mod tests {
                 found.extend(theirs.iter().filter(|t| low.contains(t.as_str())).map(|t| format!("{}:{}: {t}", f.display(), n + 1)));
             }
         }
+        // Nor are their texts among BatteryHub's: beside the catalogue's, each add-on brings its own.
+        let texts = include_str!("../lang/en.txt").lines().filter(|l| !OFFICIAL.iter().any(|o| l.starts_with(o.description)));
+        found.extend(texts.flat_map(|l| theirs.iter().filter(|t| !t.starts_with('"') && l.to_lowercase().contains(t.as_str())).map(move |t| format!("lang/en.txt: {t}: {l}"))));
         assert!(found.is_empty(), "belongs in an add-on:\n{}", found.join("\n"));
     }
 
     #[test]
     fn official_add_ons_say_who_they_are() {
-        for (o, src) in OFFICIAL.iter().zip([include_str!("../addons/components/src/lib.rs"), include_str!("../addons/music/src/widget.rs"), include_str!("../addons/microphone/src/lib.rs")]) {
+        for (o, src) in OFFICIAL.iter().zip([include_str!("../addons/components/src/lib.rs"), include_str!("../addons/music/src/widget.rs"), include_str!("../addons/microphone/src/lib.rs"), include_str!("../addons/ping/src/lib.rs")]) {
             let says = format!("\"name\":\"{}\",\"description\":\"{}\",\"icon\":\"{:X}\"", o.name, o.description, o.glyph.chars().next().unwrap() as u32);
             assert!(src.contains(&says), "{says}");
         }

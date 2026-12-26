@@ -23,11 +23,12 @@ const AUTHORS: usize = 8;
 /// What the taskbar program says for the add-ons: shown on their page (addons_page.rs).
 pub(super) const ADDONS: usize = 2;
 const CONTRIBUTORS: u32 = NAV + 15;
-/// The four authors' avatars, top to bottom.
+/// The first four authors' avatars, top to bottom.
 const AVATAR: u32 = NAV + 16;
 const S1XRR: u32 = NAV + 20;
 const NER0NCH: u32 = NAV + 21;
 const SITE: u32 = NAV + 22;
+const KIMBERLY: u32 = NAV + 23;
 const PAGES: u32 = 9;
 /// Values of the `filter` of `open` that ask for a page instead of a device.
 pub const OPEN_REQUEST: u32 = u32::MAX - 1;
@@ -511,11 +512,12 @@ impl Dash {
         } else if id == CONTRIBUTORS {
             let url = format!("https://github.com/{}/graphs/contributors", crate::update::REPO);
             crate::addons::open("explorer.exe", std::path::Path::new(&url));
-        } else if matches!(id, GITHUB | S1XRR | NER0NCH | SITE | SUPPORT | DISCORD) {
+        } else if matches!(id, GITHUB | S1XRR | NER0NCH | KIMBERLY | SITE | SUPPORT | DISCORD) {
             let url = match id {
                 GITHUB => w!("https://github.com/ferloom"),
                 S1XRR => w!("https://github.com/s1xrr"),
                 NER0NCH => w!("https://github.com/ner0nch"),
+                KIMBERLY => w!("https://github.com/KimberlyWay"),
                 SITE => w!("https://ferloom.lol/batteryhub/"),
                 SUPPORT => w!("https://ferloom.lol/donate"),
                 _ => w!("https://discord.gg/aVp2E7a9tb"),
@@ -826,24 +828,32 @@ impl Dash {
             b.text(name, label, c, RECT { left: px(56.0), right: r.right - px(8.0), ..r }, DT_LEFT | line);
             self.hits.add(r, id);
         }
-        let mut y = top + px(22.0) + (PAGES - 1) as i32 * px(48.0) + px(6.0);
-        let lit = |id, c| if self.hover == Some(id) { gui::mix(c, COLORREF(0), 0.12) } else { c };
-        for (id, name, glyph, back, ink) in [
-            (DISCORD, "Discord".to_string(), "\u{E8F2}", lit(DISCORD, COLORREF(0x00F2_6558)), COLORREF(0x00FF_FFFF)),
-            (SITE, tr("Website"), "\u{E774}", lit(SITE, t.hot), t.on_accent),
-        ] {
-            if y + px(38.0) > h {
-                break;
-            }
-            let r = rect(px(12.0), y, side - px(24.0), px(38.0));
-            b.rrect(r.left as f32, y as f32, (r.right - r.left) as f32, 38.0 * s, 10.0 * s, back, 1.0);
-            b.text(glyph, icon, ink, rect(px(25.0), y, px(21.0), px(38.0)), DT_CENTER | line);
-            b.text(&name, label, ink, RECT { left: px(56.0), right: r.right - px(8.0), ..r }, DT_LEFT | line);
-            self.hits.add(r, id);
-            y += px(44.0);
-        }
+        let nav_end = top + px(22.0) + (PAGES - 1) as i32 * px(48.0);
         let bottom = h - px(75.0);
-        if bottom > y + px(2.0) {
+        // Two small icons beside each other, over the foot; the one under the mouse lights up.
+        let y = bottom - px(42.0);
+        if y >= nav_end {
+            for (n, (id, glow)) in [(DISCORD, COLORREF(0x00F2_6558)), (SITE, t.hot)].into_iter().enumerate() {
+                let r = rect(px(17.0) + n as i32 * px(42.0), y, px(36.0), px(36.0));
+                let hover = self.hover == Some(id);
+                if hover {
+                    b.rrect(r.left as f32, y as f32, 36.0 * s, 36.0 * s, 10.0 * s, gui::mix(t.panel, glow, 0.22), 1.0);
+                }
+                let ink = if hover { glow } else { t.dim };
+                if id == DISCORD {
+                    let (x, y) = (r.left as f32 + 9.0 * s, y as f32 + 9.0 * s);
+                    draw_outline(b, &DISCORD_ICON, x, y, 18.0 * s, 1.8, ink);
+                    for (cx, cy, radius) in DISCORD_EYES {
+                        let k = 18.0 * s / 24.0;
+                        b.rrect(x + (cx - radius) * k, y + (cy - radius) * k, 2.0 * radius * k, 2.0 * radius * k, radius * k, ink, 1.0);
+                    }
+                } else {
+                    b.text("\u{E774}", icon, ink, r, DT_CENTER | line);
+                }
+                self.hits.add(r, id);
+            }
+        }
+        if bottom > nav_end + px(2.0) {
             b.fill(px(17.0), bottom, side - px(34.0), 1, t.stroke);
             draw_outline(b, &CHARGING_BATTERY_ICON, 26.0 * s, bottom as f32 + 25.0 * s, 22.0 * s, 1.9, t.hot);
             b.text("BatteryHub", label, t.text, rect(px(58.0), bottom + px(15.0), side - px(64.0), px(22.0)), DT_LEFT | line);
@@ -1065,6 +1075,7 @@ impl Dash {
             ("S", "s1xrr", tr("UI creator, helps develop device support"), Some(S1XRR)),
             ("N", "ner0nch", tr("UI creator, helps develop device support"), Some(NER0NCH)),
             ("C", "Claude", tr("AI developer (Anthropic)"), None),
+            ("K", "KimberlyWay", tr("Author of the Ping add-on"), Some(KIMBERLY)),
         ];
         // Two beside each other where they fit, all as tall as the longest role needs.
         let cols = if width > px(440.0) { 2 } else { 1 };
@@ -1073,8 +1084,11 @@ impl Dash {
         let role_w = cw - px(96.0);
         let role_h = people.iter().map(|p| b.wrapped_height(&p.2, role_f, role_w)).max().unwrap_or(0);
         let ch = (role_h + px(48.0)).max(px(72.0));
+        let rows = (people.len() as i32 + cols - 1) / cols;
         for (n, (initial, name, role, link)) in people.into_iter().enumerate() {
             let (cx, cy) = (x + n as i32 % cols * (cw + gap), y + n as i32 / cols * (ch + gap));
+            // The last one alone in its row takes all of it.
+            let cw = if n as i32 % cols == 0 && n as i32 / cols == rows - 1 { width } else { cw };
             let r = rect(cx, cy, cw, ch);
             let hover = link.is_some() && self.hover == link;
             b.card(cx as f32, cy as f32, cw as f32, ch as f32, 13.0 * s, if hover { t.card_hover } else { t.card }, t.stroke);
@@ -1090,9 +1104,11 @@ impl Dash {
                 b.text("\u{2197}", name_f, if hover { t.hot } else { t.dim }, rect(r.right - px(38.0), top, px(24.0), px(24.0)), DT_CENTER | line);
                 self.hits.add(r, id);
             }
-            self.hits.add(rect(cx + px(16.0), cy + (ch - px(52.0)) / 2, px(52.0), px(52.0)), AVATAR + n as u32);
+            if n < 4 {
+                self.hits.add(rect(cx + px(16.0), cy + (ch - px(52.0)) / 2, px(52.0), px(52.0)), AVATAR + n as u32);
+            }
         }
-        y += (4 / cols) * (ch + gap);
+        y += rows * (ch + gap);
         {
             let names = contributors(self.hwnd);
             let count = if names.is_empty() { CONTRIBUTORS_AT_BUILD } else { names.len() };
@@ -1284,9 +1300,18 @@ mod tests {
             }
         }
         let mut d = new();
+        super::super::addons_page::show(&mut d, 0);
+        super::super::addons_page::show_versions(0);
+        save("addons-versions".into(), &mut d);
+        let mut d = new();
         d.settings_open = true;
         d.prefs.data = Some(mock());
         save("my-settings".into(), &mut d);
+        d.hover = Some(DISCORD);
+        save("my-settings-lit".into(), &mut d);
+        d.prefs.page = AUTHORS;
+        save("authors".into(), &mut d);
+        d.prefs.page = 0;
         d.settings_open = false;
         d.overview.open = true;
         save("my-taskbar".into(), &mut d);

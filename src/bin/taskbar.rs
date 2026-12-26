@@ -20,6 +20,8 @@ mod panel_settings;
 mod cards;
 #[path = "taskbar/float.rs"]
 mod float;
+#[path = "taskbar/addon_devices.rs"]
+mod addon_devices;
 #[path = "taskbar/addon_host.rs"]
 mod addon_host;
 #[path = "taskbar/drawn.rs"]
@@ -673,6 +675,8 @@ fn voice_data_dir() -> std::path::PathBuf {
 /// A notification-area icon to show: device key, text in the icon, colour, level, tooltip.
 /// Starts the key of a notification-area icon that stands for a widget of an add-on.
 const SENSOR_TRAY: &str = "widget:";
+/// The same for a device whose own widget found no room.
+const DEVICE_TRAY: &str = "widget:dev:";
 
 type TrayIcon = (String, String, COLORREF, i32, String);
 
@@ -999,6 +1003,9 @@ struct App {
     digits: HashMap<String, Change<String>>,
     rings: HashMap<String, Change<f32>>,
     digit_values: HashMap<String, i32>,
+    /// The number in the icon of an add-on's widget (key -> number, and whether it has one now:
+    /// one that goes is still drawn while it shrinks away). See `alike`.
+    numbers: HashMap<String, (usize, bool)>,
     /// The sensors' widgets, one per taskbar that shows them: (taskbar, popup).
     sensor_strips: Vec<(HWND, HWND)>,
     /// Their places (registry key -> layout), read once.
@@ -1623,13 +1630,11 @@ struct Mask {
     a: Vec<u8>,
 }
 
-/// Reserve the width of the digits currently displayed, and of two where there is one: the widgets
-/// beside it do not move each time a load goes from 9 % to 10 %. The text stays against the icon.
+/// Reserve the width of the digits currently displayed: the widgets beside it do not move with every
+/// other digit, only with one more or one less, and `slide_mask` eases that. The text stays against
+/// the icon.
 fn sensor_mask(m: Mask, label: &str, font: HFONT, light: bool) -> Mask {
-    let mut sample: String = label.chars().map(|c| if c.is_ascii_digit() { '8' } else { c }).collect();
-    if sample.matches('8').count() == 1 {
-        sample = sample.replace('8', "88");
-    }
+    let sample: String = label.chars().map(|c| if c.is_ascii_digit() { '8' } else { c }).collect();
     let template = mask(&sample, font, light);
     let (w, h) = (m.w.max(template.w), m.h.max(template.h));
     if (w, h) == (m.w, m.h) {
@@ -2331,6 +2336,15 @@ fn item_captions(items: &[Item]) -> HashMap<usize, String> {
         .collect()
 }
 
+/// Which of the widgets (key, icon) look the same as another one: each gets a number, from 1, always
+/// the same whatever order they stand in.
+fn alike<T: PartialEq>(mut icons: Vec<(String, T)>) -> HashMap<String, usize> {
+    icons.sort_by(|a, b| a.0.cmp(&b.0));
+    icons.dedup_by(|a, b| a.0 == b.0);
+    let same = |i: usize, upto: usize| icons[..upto].iter().filter(|o| o.1 == icons[i].1).count();
+    (0..icons.len()).filter(|&i| same(i, icons.len()) > 1).map(|i| (icons[i].0.clone(), same(i, i) + 1)).collect()
+}
+
 /// `text` in the lower right corner of `icon`, the icon cleared 1 px around it so both stay readable
 /// on any taskbar. As tall as the icon; wider only for a caption wider than it.
 fn captioned(icon: &Mask, text: &Mask) -> Mask {
@@ -2412,6 +2426,24 @@ fn segmented_bar(w: i32, h: i32, n: i32, percent: i32, dim: COLORREF, full: COLO
     let seg = ((w - gap * (n - 1)) / n).max(h);
     let lit = (percent.clamp(0, 100) * n + 99) / 100;
     (0..n).map(|k| (bar_mask(seg, h), k * (seg + gap), 0, if k < lit { full } else { dim }, if k < lit { 255 } else { 75 })).collect()
+}
+
+/// A bar filled to `percent`, with the `value` above it when there is one.
+fn level_bar(value: Option<(Mask, COLORREF)>, percent: i32, dim: COLORREF, full: COLORREF, s: f32, vertical: bool) -> Vec<BudsLayer> {
+    let px = |v: f32| (v * s).round() as i32;
+    let (mut w, h) = (px(if vertical { 28.0 } else if value.is_some() { 40.0 } else { 38.0 }), if value.is_some() { px(3.0).max(2) } else { px(4.0).max(3) });
+    let (mut layers, mut y) = (Vec::new(), 0);
+    if let Some((m, color)) = value {
+        w = w.max(m.w);
+        y = m.h + px(if vertical { 3.0 } else { 6.0 }).max(3);
+        let x = (w - m.w) / 2;
+        layers.push((m, x, 0, color, 255));
+    }
+    layers.push((bar_mask(w, h), 0, y, dim, 75));
+    if percent > 0 {
+        layers.push((bar_mask((w * percent.min(100) / 100).max(h), h), 0, y, full, 255));
+    }
+    layers
 }
 
 /// A battery bar with rounded ends.
@@ -3029,14 +3061,45 @@ impl App {
         if self.is_sensor(strip) { self.sensor_list_of(strip).into_iter().nth(i) } else { self.visible_at(i).cloned() }
     }
 
+    /// Counts the add-ons' widgets that are shown with the same icon, whichever add-ons they are of.
+    fn number_alike<'a>(&mut self, shown: impl Iterator<Item = &'a DeviceStatus>) {
+        let mut icons = Vec::new();
+        for d in shown {
+            let slot = drawn::slot_of(d);
+            let glyph = if d.is_system() { Some(drawn::glyph(slot)) } else { addon_host::device_said(&d.key).map(|s| s.icon.map_or(' ', |i| i.0)) };
+            // Not one it draws whole, nor one with a picture of the user's.
+            let Some(glyph) = glyph.filter(|_| !drawn::draws(slot) && self.dev_look(&d.key).icon.is_none()) else { continue };
+            icons.push((d.key.clone(), drawn::icon(slot, drawn::ICON, 16).map_or(Err(glyph), |m| Ok(m.a))));
+        }
+        for (key, _) in &icons {
+            self.numbers.entry(key.clone()).or_default().1 = false;
+        }
+        self.numbers.extend(alike(icons).into_iter().map(|(key, n)| (key, (n, true))));
+    }
+
+    /// `icon` of `d` with its number in the corner: it grows in, rolls over to another and shrinks away.
+    fn numbered(&mut self, d: &DeviceStatus, icon: Mask, font: HFONT, light: bool) -> Mask {
+        let Some(&(n, on)) = self.numbers.get(&d.key) else { return icon };
+        let key = format!("{}#", d.key);
+        let size = ring_step(&mut self.rings, &key, on as u8 as f32, Instant::now());
+        if n == 0 || size < 0.1 {
+            return icon;
+        }
+        let number = self.level_mask(&key, &n.to_string(), n as i32, font, light);
+        captioned(&icon, &if size < 1.0 { scale_mask(&number, size) } else { number })
+    }
+
     /// Renders the sensors' widgets, each for its own taskbar and in that taskbar's look.
     fn paint_sensors(&mut self) {
         let pairs = self.adjacent_icons();
         let mut grown = false;
+        let mut popped = false;
         let mut leaving: Vec<HWND> = Vec::new();
-        for (bar, strip) in self.sensor_strips.clone() {
-            // A widget switched off in "My taskbar" has nothing to show, so it pops out and stays out.
-            let want = if float::switched_off(self, strip) { Vec::new() } else { self.sensor_list_of(strip) }.into_iter().map(|d| (d.key.clone(), Some(d))).collect::<Vec<_>>();
+        // A widget switched off in "My taskbar" has nothing to show, so it pops out and stays out.
+        let lists: Vec<(HWND, HWND, Vec<DeviceStatus>)> = self.sensor_strips.iter().map(|&(bar, strip)| (bar, strip, if float::switched_off(self, strip) { Vec::new() } else { self.sensor_list_of(strip) })).collect();
+        self.number_alike(lists.iter().flat_map(|l| &l.2));
+        for (bar, strip, list) in lists {
+            let want = list.into_iter().map(|d| (d.key.clone(), Some(d))).collect::<Vec<_>>();
             let key = strip.0 as isize;
             let mut v = self.views.remove(&key).unwrap_or_default();
             let pair = pairs.get(&key).copied().unwrap_or_default();
@@ -3070,6 +3133,7 @@ impl App {
                     unsafe {
                         let _ = ShowWindow(strip, SW_HIDE);
                     }
+                    popped = true;
                 }
             } else {
                 let mut target = self.bar_target(bar);
@@ -3111,8 +3175,10 @@ impl App {
         for strip in leaving {
             self.start_pop(strip, true);
         }
-        // One that changed its width: those beside it make room at once, not at the next tick.
-        if grown && self.drag.is_none() {
+        if popped && self.drag.is_none() {
+            self.close_up();
+        } else if grown && self.drag.is_none() {
+            // One that changed its width: those beside it make room at once, not at the next tick.
             self.place();
             for i in 0..self.mirrors.len() {
                 self.place_mirror_at(i);
@@ -3337,6 +3403,24 @@ impl App {
     /// A level as it is written on the taskbar: without its % when that is hidden.
     fn signed(&self, text: &str) -> String {
         if self.hide_sign { text.replace('%', "") } else { text.into() }
+    }
+
+    /// `level_mask`, as wide as its digits get (see `sensor_mask`).
+    fn steady_level(&mut self, id: &str, text: &str, value: i32, font: HFONT, light: bool) -> Mask {
+        let m = self.level_mask(id, text, value, font, light);
+        // While its width eases to another one it is left alone.
+        if self.digits.get(id).is_some_and(|c| c.going(Instant::now()) && c.from.chars().count() != c.to.chars().count()) {
+            return m;
+        }
+        sensor_mask(m, &self.signed(text), font, light)
+    }
+
+    /// The heights of the compact style's two lines, the same for every widget, so that the levels of
+    /// all of them stand on one line: the tallest of the devices' icons, and a level.
+    fn compact_heights(&mut self, s: f32) -> (i32, i32) {
+        let (icons, _, text, ..) = self.strip_fonts(s);
+        let icon = [DeviceKind::Mouse, DeviceKind::Headset, DeviceKind::Keyboard, DeviceKind::Gamepad].iter().map(|k| mask(&k.glyph().to_string(), icons, self.light).h).max().unwrap_or(0);
+        (icon, mask("88%", text, self.light).h)
     }
 
     /// The mask of the level `text` (of the value `value`), its changed digits sliding in.
@@ -3613,8 +3697,7 @@ impl App {
             }
             if let Some(mut r) = read(&d.key).filter(|r| r.percent.is_none() || pair != adjacent::Role::Single) {
                 if pair != adjacent::Role::Single {
-                    // Keep both numbers visible even in icon-only ring mode. The left
-                    // temperature uses the chip icon, not a second thermometer label.
+                    // Keep both values visible in ring mode; the left icon identifies the pair.
                     if let Some(p) = r.percent {
                         r.text = format!("{p}%");
                         r.fill = Some(p);
@@ -3622,8 +3705,8 @@ impl App {
                     r.label.clear();
                     r.beside = true;
                     if pair == adjacent::Role::Right {
-                        let m = self.level_mask(&d.key, &r.text, r.fill.unwrap_or(0), text, light);
-                        let mut value = Piece::new(Some(i), sensor_mask(m, &r.text, text, light), tint(r.hot), alpha, 0);
+                        let m = self.steady_level(&d.key, &r.text, r.fill.unwrap_or(0), text, light);
+                        let mut value = Piece::new(Some(i), m, tint(r.hot), alpha, 0);
                         value.whole = true;
                         pieces.push(value);
                         continue;
@@ -3644,27 +3727,30 @@ impl App {
                     pieces.push(piece);
                     continue;
                 }
-                let value = sensor_mask(self.level_mask(&d.key, &r.text, r.fill.unwrap_or(0), text, light), &self.signed(&r.text), text, light);
+                let value = self.steady_level(&d.key, &r.text, r.fill.unwrap_or(0), text, light);
                 let Some(fill) = r.fill.filter(|_| self.ring) else {
                     let mut icon_piece = match custom_piece(Some(i), kept.icon.as_deref(), px(24.0), own, alpha, px(5.0)) {
                         Some(p) => p,
-                        None => Piece::new(Some(i), device_icon(d, icons, light), own, alpha, px(5.0)),
+                        None => Piece::new(Some(i), self.numbered(d, device_icon(d, icons, light), caption_font, light), own, alpha, px(5.0)),
                     };
                     icon_piece.glow = glow;
                     pieces.push(icon_piece);
-                    pieces.push(Piece::new(Some(i), value, tint(r.hot), alpha, 0));
+                    pieces.push(match r.fill.filter(|_| self.show_bar) {
+                        Some(fill) => Piece::block(Some(i), &level_bar((!self.percent_off).then_some((value, tint(r.hot))), fill, fg, tint(r.hot), s, vertical), alpha, 0),
+                        None => Piece::new(Some(i), value, tint(r.hot), alpha, 0),
+                    });
                     continue;
                 };
                 // In ring style the ring shows how far it is; the reading and its label stand beside it.
                 let color = if r.hot { red } else { own };
                 let view = if r.label.is_empty() { drawn::ICON } else { drawn::BARE };
-                let (base, arc) = ring_masks_with(&reading_icon(d, view, ring_font, light), px(28.0), (2.5 * s).max(2.0), fill as f32 / 100.0, 0.0, 1.0);
+                let (base, arc) = ring_masks_with(&self.numbered(d, reading_icon(d, view, ring_font, light), caption_font, light), px(28.0), (2.5 * s).max(2.0), fill as f32 / 100.0, 0.0, 1.0);
                 let mut p = Piece::new(Some(i), base, icon_tint(r.hot), alpha, px(4.0));
                 p.second = Some((arc, color));
                 p.glow = glow;
                 pieces.push(p);
                 let label = (!r.label.is_empty()).then(|| mask(&r.label, caption_font, light));
-                let beside = match (r.beside, label) {
+                let beside = match (r.beside || self.ring_percent, label) {
                     (true, Some(label)) => Some(stack_masks(&value, &label, px(2.0))),
                     (true, None) => Some(value),
                     (false, label) => label,
@@ -3695,7 +3781,8 @@ impl App {
                         *a = (*a as f32 * shown).round() as u8;
                     }
                 }
-                let volume_text = said.fill.filter(|_| !self.percent_off && !self.ring);
+                let icon = self.numbered(d, icon, caption_font, light);
+                let volume_text = said.fill.filter(|_| (!self.percent_off || self.show_bar) && !self.ring);
                 let mut p = if self.ring {
                     let volume = said.fill.map_or(1.0, |v| v as f32 / 100.0);
                     let fill = ring_step(&mut self.rings, &format!("{}/volume", d.key), volume, Instant::now());
@@ -3710,15 +3797,19 @@ impl App {
                 pieces.push(p);
                 // The value beside it when the widget shows percentages.
                 if !self.ring && let Some(v) = volume_text {
-                    let m = self.level_mask(&format!("{}/volume", d.key), &format!("{v}%"), v, text, light);
-                    pieces.push(Piece::new(Some(i), m, if t > 0.5 { color } else { fg }, alpha, 0));
+                    let color = if t > 0.5 { color } else { fg };
+                    let m = (!self.percent_off).then(|| (self.level_mask(&format!("{}/volume", d.key), &format!("{v}%"), v, text, light), color));
+                    pieces.push(match m {
+                        Some((m, color)) if !self.show_bar => Piece::new(Some(i), m, color, alpha, 0),
+                        m => Piece::block(Some(i), &level_bar(m, v, fg, color, s, vertical), alpha, 0),
+                    });
                 }
                 continue;
             }
             let is_sys = d.is_system();
-            let show_bar = self.show_bar && !is_sys;
+            let show_bar = self.show_bar;
             // A level that is unknown is said with its "?", never by an empty bar or ring alone.
-            let show_pct = if self.ring { self.ring_percent } else { !self.percent_off || is_sys } || (d.percent < 0 && (self.ring || show_bar))
+            let show_pct = if self.ring { self.ring_percent } else { !self.percent_off || (is_sys && !show_bar) } || (d.percent < 0 && (self.ring || show_bar))
                 // "One percentage" is a layout about the number: shown in ring style too.
                 || lowest.is_some();
             let has_right = show_pct || show_bar;
@@ -3727,7 +3818,7 @@ impl App {
                 let dpx = px(28.0);
                 let thick = (2.5 * s).max(2.0);
                 let ring_gap_after = if has_right { px(4.0) } else { 0 };
-                let icon = device_icon(d, ring_font, light);
+                let icon = self.numbered(d, device_icon(d, ring_font, light), caption_font, light);
                 let p = custom_ring_piece(Some(i), kept.icon.as_deref(), dpx, thick, 0.0, 0.0, 1.0, 0.0, own, own, alpha, ring_gap_after)
                     .unwrap_or_else(|| {
                         let (base, _) = ring_masks_with(&icon, dpx, thick, 0.0, 0.0, 1.0);
@@ -3759,7 +3850,7 @@ impl App {
                 let ring_gap_after = if has_right { px(if show_bar { 6.0 } else { 5.0 }) } else { px(4.0) };
                 let fill = ring_step(&mut self.rings, &d.key, fill, now);
                 let draw_frac = ring_fill_fraction(fill, gap);
-                let icon = device_icon(d, ring_font, light);
+                let icon = self.numbered(d, device_icon(d, ring_font, light), caption_font, light);
                 let p = custom_ring_piece(Some(i), kept.icon.as_deref(), dpx, thick, draw_frac, gap, 1.0, open, icon_tint(low), ring_color, alpha, ring_gap_after)
                     .unwrap_or_else(|| {
                         let (base, mut arc) = ring_masks_with(&icon, dpx, thick, draw_frac, gap, 1.0);
@@ -3780,7 +3871,7 @@ impl App {
                 let mut icon_piece = match custom_piece(Some(i), kept.icon.as_deref(), px(24.0), icon_tint(low), alpha, icon_gap) {
                     Some(p) => p,
                     None => {
-                        let mut icon = device_icon(d, icons, light);
+                        let mut icon = self.numbered(d, device_icon(d, icons, light), caption_font, light);
                         if let Some(c) = captions.get(&i) {
                             icon = captioned(&icon, &mask(c, caption_font, light));
                         }
@@ -3823,21 +3914,11 @@ impl App {
                     None => {
                         let t = d.level();
                         let c = band_tint(settings::level_band(d, threshold), low);
-                        let m = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &self.signed(&t), text, light) };
+                        let m = if d.percent < 0 { mask(&t, text, light) } else { self.steady_level(&d.key, &t, d.percent, text, light) };
                         (m, c)
                     }
                 };
-                let bar_w = m.w.max(px(if vertical { 28.0 } else { 40.0 }));
-                let bar_h = px(3.0).max(2);
-                let vgap = px(if vertical { 3.0 } else { 6.0 }).max(3);
-                let text_x = (bar_w - m.w) / 2;
-                let bar_y = m.h + vgap;
-                let mut layers = vec![(m, text_x, 0, text_color, 255), (bar_mask(bar_w, bar_h), 0, bar_y, fg, 75)];
-                if d.percent > 0 {
-                    let fill_w = (bar_w * d.percent.clamp(0, 100) / 100).max(bar_h);
-                    layers.push((bar_mask(fill_w, bar_h), 0, bar_y, bar_color, 255));
-                }
-                pieces.push(Piece::block(Some(i), &layers, alpha, gap));
+                pieces.push(Piece::block(Some(i), &level_bar(Some((m, text_color)), d.percent, fg, bar_color, s, vertical), alpha, gap));
             } else if show_pct {
                 let piece = match both {
                     // Earbuds with both buds out: each bud's own level, each red on its own. On a
@@ -3860,25 +3941,18 @@ impl App {
                     None => {
                         let color = band_tint(settings::level_band(d, threshold), low);
                         let t = d.level();
-                        // The same width for a level of one digit as of two: no jump at 9 %, 10 %.
-                        let level = if d.percent < 0 { mask(&t, text, light) } else { sensor_mask(self.level_mask(&d.key, &t, d.percent, text, light), &self.signed(&t), text, light) };
+                        let level = if d.percent < 0 { mask(&t, text, light) } else { self.steady_level(&d.key, &t, d.percent, text, light) };
                         Piece::new(Some(i), level, color, alpha, gap)
                     }
                 };
                 pieces.push(piece);
             } else if show_bar {
-                let bar_w = px(if vertical { 28.0 } else { 38.0 });
-                let bar_h = px(4.0).max(3);
-                let mut layers = if d.levels > 1 {
+                let layers = if d.levels > 1 {
                     // A device that says its level in steps: one segment for each.
-                    segmented_bar(bar_w, bar_h, d.levels as i32, d.percent, fg, bar_color)
+                    segmented_bar(px(if vertical { 28.0 } else { 38.0 }), px(4.0).max(3), d.levels as i32, d.percent, fg, bar_color)
                 } else {
-                    vec![(bar_mask(bar_w, bar_h), 0, 0, fg, 75)]
+                    level_bar(None, d.percent, fg, bar_color, s, vertical)
                 };
-                if d.percent > 0 && d.levels <= 1 {
-                    let fill_w = (bar_w * d.percent.clamp(0, 100) / 100).max(bar_h);
-                    layers.push((bar_mask(fill_w, bar_h), 0, 0, bar_color, 255));
-                }
                 pieces.push(Piece::block(Some(i), &layers, alpha, gap));
             }
             if let Some(b) = badge {
@@ -4029,7 +4103,11 @@ impl App {
         let mut ys = vec![None; pieces.len()];
         let mut ranges: Vec<(i32, i32)> = vec![(0, 0); n];
         // Compact: icons and levels differ in height; every device gets the same two lines.
-        let (icon_h, row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, if p.whole { 0 } else { p.m.h })).collect::<Vec<_>>());
+        let (mut icon_h, mut row_h) = compact_lines(&pieces.iter().map(|p| (p.dev, if p.whole { 0 } else { p.m.h })).collect::<Vec<_>>());
+        if compact {
+            let all = self.compact_heights(s);
+            (icon_h, row_h) = (icon_h.max(all.0), row_h.max(all.1));
+        }
         let mut x = pad;
         let mut k = 0;
         for i in 0..n {
@@ -4051,7 +4129,7 @@ impl App {
                 // Compact layout puts the small pieces under the icon: keep a connection mark
                 // clear of the ring there too.
                 let gap = if self.ring { px(10.0) } else { px(1.0) };
-                let y = (h - icon_h - gap - row_h) / 2;
+                let y = ((h - icon_h - gap - row_h) / 2).max(0);
                 cx = icon.m.w.max(row_w);
                 xs[first] = start + (cx - icon.m.w) / 2;
                 ys[first] = Some(y + (icon_h - icon.m.h) / 2);
@@ -4256,7 +4334,9 @@ impl App {
         unsafe {
             if self.ring_charge_animating() || self.levels_changing() {
                 // A third of the frames when only the sensors move: they do so every two seconds.
-                let ms = if self.only_sensors_moving() { 45 } else { 15 };
+                // Behind a full-screen program only the last one.
+                let covered = std::iter::once(self.taskbar).chain(self.mirrors.iter().map(|m| m.0)).all(fullscreen_over);
+                let ms = if covered { LEVEL_MS.max(RING_CHARGE_MS) as u32 + 50 } else if self.only_sensors_moving() { 45 } else { 15 };
                 SetTimer(Some(self.main), TIMER_RING_CHARGE, ms, None);
             } else {
                 let _ = KillTimer(Some(self.main), TIMER_RING_CHARGE);
@@ -5677,7 +5757,9 @@ impl App {
             return None;
         }
         let rooms = self.rooms.borrow();
-        let short: HashSet<isize> = bars.iter().filter(|b| rooms.get(b) == Some(&false)).copied().collect();
+        let out = self.sensor_tray.borrow();
+        let device_out = |b: isize| self.sensor_strips.iter().any(|m| m.0.0 as isize == b && out.contains(&(m.1.0 as isize)) && self.device_strips.contains_key(&(m.1.0 as isize)));
+        let short: HashSet<isize> = bars.iter().filter(|b| rooms.get(b) == Some(&false) || device_out(**b)).copied().collect();
         self.short_ticks.retain(|b, _| short.contains(b));
         short.iter().filter_map(|b| {
             let n = self.short_ticks.entry(*b).or_insert(0);
@@ -5912,8 +5994,12 @@ impl App {
         if was && MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
             return true; // its menu is open: never pop it out now
         }
-        // Shown on a taskbar that is hidden or sliding: it stays as it is (see slid_away).
-        if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && slid_away(bar) {
+        if self.waits_for_pop(strip) {
+            return false;
+        }
+        // Shown on a taskbar that is hidden or sliding: it stays as it is (see slid_away). Behind a
+        // full-screen program too: nobody sees it move, it takes its place once that is gone.
+        if is_child(strip) && unsafe { GetWindowLongW(strip, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 } && (slid_away(bar) || fullscreen_over(bar)) {
             return false;
         }
         // Switched off, drawn whole by its add-on: it pops out where it is (see paint_sensors).
@@ -6042,6 +6128,7 @@ impl App {
                     if strip == self.strip || self.parked.iter().chain(self.sensor_strips.iter()).any(|m| m.1 == strip) || self.mirrors.iter().any(|m| m.1 == strip) {
                         let _ = ShowWindow(strip, SW_HIDE);
                         self.push(strip); // full content again for its next appearance
+                        left |= self.view(strip).is_some_and(|v| v.gone);
                     } else if is_our_strip(strip) {
                         self.views.remove(&(strip.0 as isize));
                         let _ = DestroyWindow(strip);
@@ -6052,19 +6139,36 @@ impl App {
         }
         // Those beside it close up now, not at the next tick.
         if left && self.drag.is_none() {
-            self.ghosts.borrow_mut().clear();
-            self.last_place = Default::default();
-            self.place();
-            for i in 0..self.mirrors.len() {
-                self.place_mirror_at(i);
-            }
-            self.place_sensors();
+            self.close_up();
         }
         if self.mirror_in.is_empty() {
             unsafe {
                 let _ = KillTimer(Some(self.main), TIMER_MIRROR_IN);
             }
         }
+    }
+
+    /// A widget has popped out: the others take its room.
+    fn close_up(&mut self) {
+        self.ghosts.borrow_mut().clear();
+        self.last_place = Default::default();
+        self.place();
+        for i in 0..self.mirrors.len() {
+            self.place_mirror_at(i);
+        }
+        self.place_sensors();
+    }
+
+    /// `strip` shows while another widget is still popping out for good: it stays where it is until
+    /// that one is gone (`close_up`), or it would slide over it.
+    fn waits_for_pop(&self, strip: HWND) -> bool {
+        let shows = |h: HWND| unsafe { IsWindowVisible(h).as_bool() };
+        let known = |h: HWND| h == self.strip || self.mirrors.iter().chain(&self.parked).chain(&self.sensor_strips).any(|m| m.1 == h);
+        shows(strip)
+            && (self.mirror_in.iter().any(|&(h, _, leaving)| leaving && h != strip && !known(h) && shows(h))
+                || self.sensor_strips.iter().any(|&(_, h)| {
+                    h != strip && self.view(h).is_some_and(|v| v.gone && (!v.presence.is_empty() || self.leaving(h))) && !float::is_out(self, h) && shows(h)
+                }))
     }
 
     /// Places a copy just left of the secondary taskbar's clock (Windows 10 / ExplorerPatcher
@@ -6221,10 +6325,18 @@ impl App {
             }
             // Not enough room beside this taskbar's task buttons: rings, else hidden (see tick).
             let Some(room) = self.room_or_squeeze(strip, bar, br, left, top, size.cx, right, s, &lay) else {
+                // The icons are being read anew (a tray icon came): it goes along with the widgets
+                // beside it, which would move onto it, unless something is known to be there.
+                if IsWindowVisible(strip).as_bool() && batteryhub::tray_probe::has_room(&self.icon_spans(bar, br), left, left + size.cx) {
+                    self.show_mirror_at(bar, strip, left, top, size);
+                }
                 return true;
             };
             if !sensor {
                 self.rooms.borrow_mut().insert(bar.0 as isize, room);
+            }
+            if room && self.device_strips.contains_key(&(strip.0 as isize)) {
+                self.sensor_tray.borrow_mut().remove(&(strip.0 as isize));
             }
             // No room where it was put: it stands by the clock rather than vanishes.
             // The next place to try: by the clock, left, by the icons, and last the notification area.
@@ -6241,8 +6353,9 @@ impl App {
                 if sensor && fallen == 4 {
                     self.sensor_tray.borrow_mut().insert(strip.0 as isize);
                 } else if sensor && fallen == last {
-                    // A device's: its own place is tried again at the next tick.
+                    // A device's: its own place is tried again at the next tick, an icon until then.
                     self.fell_right.borrow_mut().remove(&(strip.0 as isize));
+                    self.sensor_tray.borrow_mut().insert(strip.0 as isize);
                 }
                 self.glides.borrow_mut().retain(|g| g.strip != strip);
                 // Pops out (place_mirror_at starts it), then hides.
@@ -6371,7 +6484,8 @@ impl App {
             wanted.push(("\u{0}none".into(), "-".into(), normal, -1, tr("BatteryHub: no devices found")));
         }
         let keep: HashSet<String> = wanted.iter().map(|w| w.0.clone()).collect();
-        let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k) && !k.starts_with(SENSOR_TRAY)).cloned().collect();
+        // A device's own icon for lack of room goes too: it is among these now.
+        let stale: Vec<String> = self.tray.keys().filter(|k| !keep.contains(*k) && (!k.starts_with(SENSOR_TRAY) || k.starts_with(DEVICE_TRAY))).cloned().collect();
         for k in stale {
             self.remove_tray_icon(&k);
         }
@@ -6404,6 +6518,16 @@ impl App {
         }
     }
 
+    /// The devices whose own widget found no room on any taskbar.
+    fn roomless_devices(&self) -> Vec<String> {
+        let out = self.sensor_tray.borrow();
+        let mut keys: Vec<String> = out.iter().filter_map(|h| self.device_strips.get(h)).cloned().collect();
+        keys.sort();
+        keys.dedup();
+        keys.retain(|k| self.device_strips.iter().all(|(h, d)| d != k || out.contains(h)));
+        keys
+    }
+
     /// The widgets that found no room on any taskbar show as notification-area icons, with their
     /// reading in them.
     fn sync_sensor_tray(&mut self) {
@@ -6414,20 +6538,28 @@ impl App {
         let normal = if light { rgb(20, 20, 20) } else { rgb(255, 255, 255) };
         let size = unsafe { windows::Win32::UI::HiDpi::GetSystemMetricsForDpi(SM_CXSMICON, windows::Win32::UI::HiDpi::GetDpiForSystem()) };
         let readings = drawn::readings();
-        let mut wanted: Vec<(String, String, String)> = Vec::new();
+        let mut wanted: Vec<TrayIcon> = Vec::new();
         for h in self.sensor_tray.borrow().iter() {
             let Some(slot) = self.sensor_kinds.get(h) else { continue };
             let Some(d) = readings.iter().find(|d| drawn::slot_of(d) == *slot) else { continue };
             let text = if d.percent >= 0 { d.percent.to_string() } else { d.level_text.split_whitespace().next().unwrap_or("-").to_string() };
-            wanted.push((format!("{SENSOR_TRAY}{slot}"), text, d.name.clone()));
+            wanted.push((format!("{SENSOR_TRAY}{slot}"), text, normal, -1, d.name.clone()));
+        }
+        // With no room for the devices' widget either, every device has an icon already (sync_tray).
+        if !self.crowded && !self.fallback {
+            for d in self.roomless_devices().iter().filter_map(|k| self.devices.get(k)).map(|t| &t.status) {
+                let text = if d.percent >= 0 { d.percent.to_string() } else { "?".into() };
+                let color = ui::level_color(d, light, normal, settings::threshold(SETTINGS_KEY, &d.key));
+                wanted.push((format!("{DEVICE_TRAY}{}", d.key), text, color, d.percent, tip_of(d)));
+            }
         }
         let keep: HashSet<&String> = wanted.iter().map(|w| &w.0).collect();
         let stale: Vec<String> = self.tray.keys().filter(|k| k.starts_with(SENSOR_TRAY) && !keep.contains(k)).cloned().collect();
         for k in stale {
             self.remove_tray_icon(&k);
         }
-        for (key, text, tip) in wanted {
-            let Some(icon) = ui::number_icon(&text, normal, -1, size, light) else { continue };
+        for (key, text, color, level, tip) in wanted {
+            let Some(icon) = ui::number_icon(&text, color, level, size, light) else { continue };
             let uid = match self.tray.get(&key) {
                 Some((u, _)) => *u,
                 None => tray_uid(&key, self.tray.values().map(|v| v.0).collect()),
@@ -6506,12 +6638,20 @@ impl App {
         }
         float::sync(self);
         self.sync_sensor_tray();
+        if self.waits_for_pop(self.strip) {
+            return;
+        }
         if float::is_out(self, self.strip) {
             unsafe {
                 if IsWindowVisible(self.strip).as_bool() {
                     let _ = ShowWindow(self.strip, SW_HIDE);
                 }
             }
+            return;
+        }
+        // Behind a full-screen program it stays as it is, like the other widgets (place_widget).
+        if !self.strip.0.is_null() && !self.strip_popup && unsafe { IsWindowVisible(self.strip).as_bool() } && fullscreen_over(self.taskbar) {
+            self.forget_room(self.taskbar);
             return;
         }
         // Waiting for the copies only before the widget first appears (so every taskbar shows it at
@@ -6600,7 +6740,13 @@ impl App {
             } else {
                 self.room_or_squeeze(self.strip, self.taskbar, bar, left, top, self.mv.size.cx, right, self.scale(), &lay)
             };
-            let Some(room) = room else { return };
+            let Some(room) = room else {
+                // Along with the widgets beside it, as in place_mirror.
+                if IsWindowVisible(self.strip).as_bool() && batteryhub::tray_probe::has_room(&self.icon_spans(self.taskbar, bar), left, left + self.mv.size.cx) {
+                    self.place_strip_at(left, top, (tr, bar, left));
+                }
+                return;
+            };
             self.rooms.borrow_mut().insert(self.taskbar.0 as isize, room);
             if room {
                 self.no_room_since = None;
@@ -7370,7 +7516,7 @@ impl App {
     fn start_dpi_change(&self, key: &str, token: u8, value: Option<u16>) -> bool {
         let Some(status) = self.devices.get(key).map(|d| &d.status) else { return false };
         let other_mouse = batteryhub::drivers::mouse::handled_here(status);
-        let Some(hw) = status.hw else { return false };
+        let Some(hw) = status.settings_hw() else { return false };
         if !other_mouse && hw.0 != 0x1532 {
             return false;
         }
@@ -7414,7 +7560,7 @@ impl App {
     fn start_dpi_write(&self, key: &str, count: usize, requester: HWND, ticket: u32, change: batteryhub::drivers::razer::DpiDashboardChange) -> bool {
         use batteryhub::drivers::razer::{BUSY, DpiDashboardChange, DpiModeResult, change_dashboard_dpi, change_dashboard_dpi_mode};
         let Some(status) = self.devices.get(key).map(|d| &d.status) else { return false };
-        let Some(hw) = status.hw else { return false };
+        let Some(hw) = status.settings_hw() else { return false };
         if !status.live_mouse_dpi().is_some_and(|dpi| dpi.stages.len() == count && batteryhub::drivers::mouse::dpi_change_allowed(status, change, dpi)) {
             return false;
         }
@@ -7453,7 +7599,7 @@ impl App {
         let MouseSettingRequest { setting, ticket, hw, requested, key } = request;
         let Some(status) = self.devices.get(key).map(|d| &d.status) else { return false };
         let options = setting.options(mouse_profile(status, false));
-        if !status.connected || status.asleep || status.hw != Some(hw) || options.is_empty()
+        if !status.connected || status.asleep || status.settings_hw() != Some(hw) || options.is_empty()
             || requested.is_some_and(|value| !options.contains(&value)) || !batteryhub::dashboard::shows_device(requester, key)
         {
             return false;
@@ -7518,7 +7664,7 @@ impl App {
         let content = self.card_anim.content.clone()?;
         let (slot, value) = self.card_dpi_slot(&content)?;
         let d = self.devices.get(&content.key)?;
-        let (vid, pid) = d.status.hw?;
+        let (vid, pid) = d.status.settings_hw()?;
         let hit = content.dpi_hits.iter().find(|h| h.stage == slot)?;
         let (mut pt, mut rc) = (POINT::default(), RECT::default());
         unsafe {
@@ -7543,7 +7689,7 @@ impl App {
     /// A DPI write finished: the device shows the stages the mouse reports now.
     fn on_dpi_done(&mut self, key: String, hw: (u16, u16), dpi: Option<DpiState>) -> bool {
         let Some(dpi) = dpi else { return false };
-        let Some(t) = self.devices.get_mut(&key).filter(|t| t.status.hw == Some(hw)) else { return false };
+        let Some(t) = self.devices.get_mut(&key).filter(|t| t.status.settings_hw() == Some(hw)) else { return false };
         t.status.dpi = Some(dpi);
         if self.polling {
             self.dpi_confirmed_during_poll.insert(key.clone());
@@ -8505,9 +8651,8 @@ impl App {
 
     /// A widget here is of an add-on that is not there or not switched on any more.
     fn lost_an_add_on(&self) -> bool {
-        let (slots, ids) = (drawn::slots(), batteryhub::addons::ids());
-        let on = |id: &str| ids.iter().any(|i| i == id) && batteryhub::addons::is_on(id);
-        self.sensor_kinds.values().any(|k| !slots.contains(k)) || self.device_strips.values().any(|k| k.strip_prefix("addon:").is_some_and(|id| !on(id)))
+        let slots = drawn::slots();
+        self.sensor_kinds.values().any(|k| !slots.contains(k)) || self.device_strips.values().any(|k| k.strip_prefix("addon:").is_some_and(|id| !addon_host::enabled(id)))
     }
 
     /// Runs `change`, which may make widgets wider or narrower, and puts the ones placed by hand
@@ -8525,7 +8670,7 @@ impl App {
             let mut end = POINT { x: right, y: 0 };
             to_bar(bar, &mut end);
             // A widget that is gone leaves no gap: the ones that stood beside it close up.
-            let widths: Vec<i32> = was.iter().map(|m| if unsafe { IsWindowVisible(m.0) }.as_bool() && self.view(m.0).is_some_and(|v| !v.gone) { self.view(m.0).map_or(m.2, |v| v.size.cx) } else { 0 }).collect();
+            let widths: Vec<i32> = was.iter().map(|m| if unsafe { IsWindowVisible(m.0) }.as_bool() && !self.leaving(m.0) && self.view(m.0).is_some_and(|v| !v.gone) { self.view(m.0).map_or(m.2, |v| v.size.cx) } else { 0 }).collect();
             let s = bar_scale(bar);
             let old: Vec<(i32, i32)> = was.iter().map(|m| (m.1, m.2)).collect();
             let new = repacked(&old, &widths, end.x, (24.0 * s) as i32);
@@ -8917,14 +9062,19 @@ impl App {
         }
     }
 
-    /// "Delete device" in the dashboard: forgets a disconnected device altogether (measurements,
-    /// settings and its entry). A device that is connected right now is left alone.
+    /// "Delete device" in the dashboard. A device that is connected right now is left alone.
     fn delete_device(&mut self, key: &str) -> bool {
         let connections = settings::connection_keys(&self.merged, key);
         // One kept on the taskbar while it is away counts as connected and asleep.
         if connections.iter().any(|k| self.devices.get(k).is_some_and(|t| t.status.connected && !t.status.asleep)) {
             return false;
         }
+        self.forget_device(key)
+    }
+
+    /// Forgets a device altogether: measurements, settings and its entry.
+    fn forget_device(&mut self, key: &str) -> bool {
+        let connections = settings::connection_keys(&self.merged, key);
         if self.reset_history(key).is_err() {
             return false;
         }
@@ -8942,7 +9092,11 @@ impl App {
         self.names = settings::names(SETTINGS_KEY);
         self.merged = settings::merged_targets(SETTINGS_KEY);
         self.hidden = settings::hidden(SETTINGS_KEY);
-        self.paint();
+        // It does not come back: its widget leaves no gap.
+        self.keeping_rows(|a| {
+            a.paint();
+            a.sync_sensor_strips();
+        });
         self.send_to_dashboards();
         dbg_log(&format!("device {key} deleted"));
         true
@@ -9321,6 +9475,7 @@ impl App {
         apply_legacy_receiver_keys(&mut fresh);
         fresh.extend(demo_devices());
         fresh.extend(addon_host::devices_with_devices());
+        fresh.extend(addon_devices::all());
         self.infer_charging(&mut fresh);
         self.canonicalize(&mut fresh);
         self.polling = false;
@@ -10500,7 +10655,7 @@ enum SelectedMonitor {
 
 /// The chosen monitor, or None when it is not connected. A saved id that
 /// matches none exactly still matches the only connected monitor of the same model (a laptop
-/// panel's id changes when a MUX switch moves it to the other GPU).
+/// panel's id changes when a MUX switch moves it to the other graphics card).
 fn find_monitor(primary: &str, others: &[String], choice: &str) -> Option<SelectedMonitor> {
     let monitors = std::iter::once((SelectedMonitor::Main, primary))
         .chain(others.iter().enumerate().map(|(i, id)| (SelectedMonitor::Other(i), id.as_str())));
@@ -10998,7 +11153,7 @@ unsafe fn show_menu_once(
                 }
                 // What can be changed from here, as the add-on's manifest lists it: BatteryHub makes the items.
                 let manifest = addons::widget::manifest(&id);
-                for (k, set) in manifest.iter().flat_map(|m| m.settings.iter()).enumerate().filter(|(k, s)| *k < 16 && s.kind != "choose") {
+                for (k, set) in manifest.iter().flat_map(|m| m.settings.iter()).enumerate().filter(|(k, s)| *k < 16 && !["choose", "several"].contains(&s.kind.as_str())) {
                     let (text, on) = match set.kind.as_str() {
                         "toggle" => (tr(&set.name), addons::option(&id, &set.key, set.default != 0)),
                         "cycle" => (format!("{}: {}", tr(&set.name), set.shown(addons::setting(&id, &set.key, set.default))), false),
@@ -12767,8 +12922,6 @@ fn squeeze_step(can_squeeze: bool, squeezed: bool, fits: bool, other_fits: impl 
     }
 }
 
-/// Joins the visible readings for one processor. Each source keeps its own key and history. In ring
-/// style they stay apart: the load has its ring, the temperature a ring of its own.
 /// Reading of a whole widget drawn by an add-on, or by the text add-ons together.
 fn whole(slot: drawn::Slot) -> bool {
     slot == addon_host::KEY || drawn::draws(slot)
@@ -13909,6 +14062,14 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 batteryhub::dashboard::preferences::changed();
                 LRESULT(0)
             }
+            addon_devices::WM_DEVICES => {
+                with_app(App::on_addon_devices);
+                LRESULT(0)
+            }
+            addon_devices::WM_REMOVED => {
+                with_app(App::on_addon_removed);
+                LRESULT(0)
+            }
             drawn::WM_READ => {
                 with_app(App::on_readings);
                 LRESULT(0)
@@ -14065,7 +14226,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     return LRESULT(0);
                 };
                 let outcome = with_app(|a| {
-                    if missing_saved_stages && a.devices.get(&key).is_some_and(|d| d.status.hw == Some(hw)) {
+                    if missing_saved_stages && a.devices.get(&key).is_some_and(|d| d.status.settings_hw() == Some(hw)) {
                         return batteryhub::dashboard::DPI_WRITE_NEEDS_STAGE;
                     }
                     let confirmed = a.on_dpi_done(key, hw, dpi);
@@ -14090,7 +14251,7 @@ extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     let mut pid = 0;
                     GetWindowThreadProcessId(requester, Some(&mut pid));
                     if pid == requester_pid && batteryhub::dashboard::shows_device(requester, &key) {
-                        let still_live = with_app(|a| a.devices.get(&key).is_some_and(|d| d.status.hw == Some(hw) && d.status.connected && !d.status.asleep))
+                        let still_live = with_app(|a| a.devices.get(&key).is_some_and(|d| d.status.settings_hw() == Some(hw) && d.status.connected && !d.status.asleep))
                             .unwrap_or(false);
                         let value = if still_live { reading } else { MouseSettingReading::Failed };
                         // Who controls the mouse decides what it lets the tab change: keep the
@@ -14832,11 +14993,44 @@ mod tests {
     }
 
     #[test]
-    fn a_level_of_one_digit_is_as_wide_as_one_of_two() {
+    fn a_level_is_as_wide_as_its_digits() {
         let f = make_font(13, 400, "Segoe UI Variable Text", "Segoe UI", 0);
         let wide = |t: &str| sensor_mask(mask(t, f, false), t, f, false).w;
-        assert_eq!(wide("9%"), wide("10%"));
-        assert_eq!(wide("1%"), wide("47%"));
+        assert_eq!(wide("11%"), wide("47%"));
+        assert!(wide("0%") < wide("10%") && wide("10%") < wide("100%"));
+    }
+
+    #[test]
+    fn a_reading_has_a_bar_like_a_battery() {
+        let cpu = |percent| DeviceStatus { kind: DeviceKind::Reading, ..speaker(percent) };
+        // The number over the bar; the bar alone; without bars the number stays.
+        for (show_bar, percent_off, layers) in [(true, false, true), (true, true, true), (false, true, false)] {
+            let mut app = App { show_bar, percent_off, ..Default::default() };
+            let (reading, battery) = (pieces_of(&mut app, cpu(50)), pieces_of(&mut app, speaker(50)));
+            assert_eq!(reading.len(), 2, "bar {show_bar}, no number {percent_off}");
+            assert_eq!(reading[1].rgba.is_some(), layers);
+            if show_bar {
+                assert_eq!((reading[1].m.w, reading[1].m.h), (battery[1].m.w, battery[1].m.h));
+            }
+        }
+    }
+
+    #[test]
+    fn the_compact_levels_of_all_widgets_stand_on_one_line() {
+        let mut app = App { compact: true, ..Default::default() };
+        // The lowest row with ink: the foot of the level.
+        let mut foot = |d: DeviceStatus| {
+            let items = [Item { key: d.key.clone(), dev: Some(d), vis: Some(0), f: 1.0, p: 1.0 }];
+            let mut v = View::default();
+            let pieces = app.pieces(&items, 1.0, false, adjacent::Role::Single);
+            app.render_row(Some(&mut v), &pieces, &items, 48, 1.0, 0.0, false, 8.0);
+            let w = v.size.cx as usize;
+            v.px.chunks(w).rposition(|row| row.iter().any(|p| p >> 24 > 100)).unwrap()
+        };
+        let at = foot(speaker(50));
+        for kind in [DeviceKind::Mouse, DeviceKind::Headset, DeviceKind::Keyboard, DeviceKind::Gamepad, DeviceKind::Reading] {
+            assert_eq!(foot(DeviceStatus { kind, ..speaker(50) }), at, "{kind:?}");
+        }
     }
 
     #[test]
@@ -15026,6 +15220,21 @@ mod tests {
         app.overflow_notice_shown = true;
         app.short_ticks.insert(2, ROOM_SAID_TICKS - 1);
         assert_eq!(app.overflow_notice_due(&[1, 2]), None);
+    }
+
+    #[test]
+    fn a_device_without_room_for_its_widget_gets_an_icon_and_is_said() {
+        let mut app = App::default();
+        let h = |n: isize| HWND(n as *mut c_void);
+        // The headset on both monitors, the mouse on the first.
+        app.sensor_strips = vec![(h(1), h(11)), (h(2), h(12)), (h(1), h(13))];
+        app.device_strips = HashMap::from([(11, "headset".to_string()), (12, "headset".to_string()), (13, "mouse".to_string())]);
+        app.sensor_tray.borrow_mut().insert(11);
+        assert!(app.roomless_devices().is_empty(), "the other monitor still shows it");
+        app.sensor_tray.borrow_mut().insert(12);
+        assert_eq!(app.roomless_devices(), ["headset"]);
+        app.short_ticks.insert(1, ROOM_SAID_TICKS - 1);
+        assert_eq!(app.overflow_notice_due(&[1, 2]), Some(1));
     }
 
     #[test]
@@ -15685,6 +15894,38 @@ mod tests {
             let (arc, _) = p[0].second.as_ref().unwrap();
             assert!(arc.a[14 * 28 + 25] > 128);
         }
+    }
+
+    #[test]
+    fn widgets_with_the_same_icon_get_numbers() {
+        let of = |v: &[(&str, u8)]| {
+            let mut n: Vec<_> = alike(v.iter().map(|(k, i)| (k.to_string(), *i)).collect()).into_iter().collect();
+            n.sort();
+            n
+        };
+        assert!(of(&[("a", 1), ("b", 2)]).is_empty());
+        // On two monitors it is one widget still.
+        assert!(of(&[("a", 1), ("a", 1)]).is_empty());
+        let two = [("a".to_string(), 1), ("a#x".to_string(), 2)];
+        assert_eq!((of(&[("a#x", 1), ("b", 2), ("a", 1)]), of(&[("a", 1), ("a#x", 1)])), (two.to_vec(), two.to_vec()));
+
+        // A second one comes: the first one's number grows in, and shrinks away when it goes.
+        let mut app = App::default();
+        let (d, icon) = (speaker(50), Mask { w: 20, h: 20, a: vec![255; 400] });
+        let font = make_font(12, 400, "Segoe UI", "Segoe UI", 0);
+        let drawn = |app: &mut App, n: (usize, bool), later: bool| {
+            app.numbers.insert(d.key.clone(), n);
+            app.numbered(&d, icon.clone(), font, false);
+            if later {
+                app.rings.values_mut().for_each(|c| c.at = Instant::now().checked_sub(std::time::Duration::from_secs(2)).unwrap());
+            }
+            app.numbered(&d, icon.clone(), font, false).a != icon.a
+        };
+        assert!(!drawn(&mut app, (0, false), true));
+        assert!(!drawn(&mut app, (1, true), false) && app.levels_changing());
+        assert!(drawn(&mut app, (1, true), true) && !app.levels_changing());
+        assert!(drawn(&mut app, (1, false), false) && app.levels_changing());
+        assert!(!drawn(&mut app, (1, false), true));
     }
 
     #[test]

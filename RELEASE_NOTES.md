@@ -23,7 +23,11 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **GPU load** was far too low on some NVIDIA cards, e.g. RTX 50, as the 3D work was missing (#1362, #1192).
 - **CPU load** now matches Task Manager, which counts the boost clock too (#1362).
 - **Windows on ARM:** the setup and the program no longer need the Visual C++ Runtime.
+- **A device whose widget has no room on the taskbar** no longer vanishes without a word: it shows as an icon beside the clock until there is room again, and BatteryHub says so once.
 - **Add-on settings** with several values open a list instead of jumping to the next value.
+- **A widget that goes away** pops out fully before the others take its place; they slid over it.
+- **A device that is deleted**, or whose add-on is switched off or uninstalled, no longer leaves a gap on the taskbar.
+- **An unofficial add-on added again from a changed file** kept running as the old one until BatteryHub was restarted.
 - **MCHOSE V9 Turbo+** no longer disappears or shows "asleep" while its dongle is silent, also after a restart (#1305).
 - **ROG Strix Scope RX TKL Wireless Deluxe** was never shown (#1275).
 - **AJAZZ AK966** and other keyboards on the same receiver stayed "charging" after the cable was unplugged, by [Stormeni](https://github.com/Stormeni) (#451).
@@ -34,6 +38,7 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **SCYROX V12M Ultra** was never shown: its receiver answers with another frame, found by [iDea-u](https://github.com/iDea-u) (#1045).
 - **Pulsar X2 V3 / X2H v3:** the mouse stays in the list, dimmed with its last level, when the dongle says it cannot reach it.
 - **Rapoo VT mice:** a third charging state was not understood, so the level could go missing on the charger. May help with #1371.
+- **Yealink BH72** on the BT51 dongle never answered. It is now asked the way Yealink USB Connect does it, from a capture by [erjep11](https://github.com/erjep11) (#1286). Not confirmed yet.
 - **EWEADN mice** on their 8K receiver are called "EWEADN mouse", not "Wireless mouse".
 - **Hide the % sign** no longer leaves a gap where the sign was, so the number stands centred (#1255).
 - **ATK X1 Ultimate 2.0:** its DPI was shown five times too high and would have been written wrong, with *Try to read unknown devices* on. Measured by [gjhwssg](https://github.com/gjhwssg) (#1323).
@@ -45,7 +50,17 @@ Fixes for what you reported after 3.0, new devices and what you asked for. Thank
 - **Choose the install folder:** *Change folder...* in the setup, or `/DIR=D:\Apps` on the command line (#1291). An installed BatteryHub stays where it is when it updates.
 - **Don't read this device:** a button in *Help* → *Request support for a device...* that makes BatteryHub leave a device alone, e.g. a keyboard that wakes up or drops keys each time it is asked (#1151). The same button brings it back.
 - **MCHOSE A7 Pro:** DPI levels on the card and in *Mouse*, from the measurements of [lilinng-163](https://github.com/lilinng-163) (#1267).
-- **Disk** in the *Components* add-on: how busy the busiest disk is, off until you switch it on (#1307).
+- **Disk** in the *Components* add-on: how busy a disk is, off until you switch it on. It shows the disk Windows is on, and any other you pick under *Disks to show*, each as a widget of its own called e.g. *Disk (Lexar SSD NM620 1TB)* (#1307).
+- **Ping**, a new official add-on by [KimberlyWay](https://github.com/KimberlyWay): the ping of up to eight servers on the taskbar, with a card that has a bar for every answer. It pings only the servers on your list; at first these are Cloudflare's, Google's and Quad9's. As a ring it fills up to 100 ms (or what you choose) and turns red above that.
+- **A finished add-on for a device to start from:** [addons/examples/logitech-g-pro-2-lightspeed](addons/examples/logitech-g-pro-2-lightspeed) is a driver for that mouse: battery, DPI levels and polling rate.
+- **Bars for every widget:** the disk, the other readings and the microphone can be shown with a bar like a battery, and in the style with the icon above the number all numbers stand on one line.
+- **Widgets as wide as what they show:** no empty place beside `0%` any more. A widget grows and shrinks smoothly with its number and the ones beside it move along; behind a full-screen program they wait until it is gone. A new icon beside the clock moves all of them together; one used to stay behind for a moment, under its neighbour.
+- **Add-ons:** *Check for updates* says what it found right in the list, with *Update* beside an add-on that has a new version.
+- **The ARM64 setup** no longer needs the Visual C++ Redistributable.
+- **Numbers for equal icons:** when two add-on widgets have the same icon, each gets a small number in it (#1307).
+- **Add-ons can support devices:** an add-on that reads a battery only says its level, and BatteryHub shows the device like its own, with a card, history and warnings. A mouse can bring its DPI levels, polling rate, lift-off and sleep time too, and they are changed in *Configure* as for any other. Its VID/PID is shown too. Such a device has *(add-on)* behind its name, and goes with its history when the add-on is uninstalled. The [guide](docs/ADDONS.md) leads from the first diagnosis to a finished add-on.
+- **The updater knows the coming names of the setups,** `BatteryHub-Taskbar-Setup-v...-x64.exe` and `-arm64.exe`. This release still has the old ones, as BatteryHub 2.9 and older could take the wrong file otherwise.
+- **Older versions of the official add-ons** are a page of their own that shows which one is installed, instead of a plain menu.
 - **Load and temperature in one widget:** `6% 44 °C` behind one icon, for the CPU and the GPU (*Components* settings, #1367).
 - **New values every** 2, 5, 10 or 30 seconds for a calmer taskbar (*Components* settings, #1095).
 
@@ -56,7 +71,8 @@ Read as their owners' captures or other open projects describe. Most were not tr
 - **Headsets:** VGN Siren V2 (#1366), iKF-V11 Pro, V11 Pro 2.0, V11 Turbo and King G (#1039), XIBERIA K03S on `10D6:4801` (#1292), TAIDU THS326 (#1233), ZhuAudio ZG4 / DaiLing G3 (#516), Razer Nari Ultimate (#463), JBL Tour Pro 3 on the JBL Smart Tx.
 - **Mice:** VGN Dragonfly F1 V2 Pro+ (#1237), HECATE G3M Pro (#1079), MpandaMouse, EWEADN Z7 on its cable (#548), EWEADN G2 SE, GAMEBOOSTER GB-WM18W, OMW950 (#1232), AULA SC580 EVO, Fantech KANATA WG9RD (#496), FURYCUBE G11 and three more on the same receivers, Rapoo VT3 Max Master V2 (#1372) and 23 more Rapoo VT models, AJAZZ AJ179 and AJ159 on NearLink, RAWM Leviathan V4 and other RAWM mice on their cable, ZONE 51 Sage Pro.
 - **Keyboards:** VK87 Max V2 (#1035), CHERRY MX 2.0S (#1271), ILOVBEE B98 (#1205), DAREU keyboards on `260D:0037` (#1257), ASUS TX75 Analog by [2233329-cyber](https://github.com/2233329-cyber) (#1369), ROG Strix Morph 96 on its cable (#1284).
-- **Controller:** BEITONG KP40B2 (#1227).
+- **More than 400 receivers and cables** from other open projects: ATK / VXE NearLink mice on their cables, HECATE mice and headsets, VGN mice on their cables, SCYROX, CROCIRIS, Delux, DAREU, Lenovo Legion, Darmoshark, Machenike and Thunderobot mice, ENDORFY, Ducky, KZZI and SONiX keyboards, XIBERIA headsets, 20 more Rapoo VT models and the Jabra Link 380. The whole list is in [DEVICES.md](DEVICES.md).
+- **Controllers:** BEITONG KP40B2 (#1227), Razer Wolverine V3 Pro in PC mode. It is asked only while you use it, so that it can go to sleep.
 - **Mice on the HS6209 receiver** `32C2:0018`, by [LinineTy](https://github.com/LinineTy) (#1364).
 - **VK M5 EVO** (#1361).
 - **ARDOR GAMING Fury V2** shows that it is charging on its cable (#1302).

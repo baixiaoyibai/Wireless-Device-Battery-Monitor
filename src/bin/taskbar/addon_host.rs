@@ -167,19 +167,26 @@ pub(super) fn tell_language() {
     for id in addons::ids().iter().filter(|id| addons::isolated(id) || !addons::OFFICIAL.iter().any(|o| o.id == **id)) {
         send_to(id, &format!("lang {code}"));
     }
+    // "(add-on)" behind the names of the devices they read.
+    drawn::post(addon_devices::WM_DEVICES);
+}
+
+/// Whether the add-on is installed and switched on.
+pub(super) fn enabled(id: &str) -> bool {
+    addons::ids().iter().any(|i| i == id) && addons::is_on(id)
 }
 
 /// The kind of device an add-on says it is, by its English name.
-fn kind_of(name: &str) -> DeviceKind {
+pub(super) fn kind_of(name: &str) -> Option<DeviceKind> {
     use DeviceKind::*;
-    [Mouse, Headset, Keyboard, Gamepad, Phone, Microphone, Earbuds].into_iter().find(|k| k.label_en().eq_ignore_ascii_case(name)).unwrap_or(Speaker)
+    [Mouse, Headset, Keyboard, Gamepad, Phone, Microphone, Earbuds, Speaker].into_iter().find(|k| k.label_en().eq_ignore_ascii_case(name))
 }
 
 fn device_status(t: &Said) -> DeviceStatus {
     DeviceStatus {
         key: format!("{DEVICE_PREFIX}{}", t.id),
         name: format!("{} \u{b7} {}", said_text(&t.name), tr("add-on")),
-        kind: kind_of(&t.kind),
+        kind: kind_of(&t.kind).unwrap_or(DeviceKind::Speaker),
         connected: true,
         percent: -1,
         level_text: said_text(&t.hover),
@@ -323,7 +330,7 @@ fn take_in(id: &str, line: &str) {
         return;
     };
     let text = |k: &str| o.GetNamedString(&HSTRING::from(k)).map(|v| v.to_string()).unwrap_or_default();
-    if drawn::take_in(id, &o) {
+    if addon_devices::take_in(id, &o) || drawn::take_in(id, &o) {
         return;
     }
     // {"log":"..."}: a line for BatteryHub's log (at most 30 a minute from one add-on).
@@ -397,6 +404,8 @@ fn spawn(a: &Addon) -> Result<Running, Fault> {
         return Ok(Running::Thread { stop, stamp: addons::stamp(&a.id), thread });
     }
     let folder = addons::dir().join(&a.id);
+    // Before it starts: a file that changes from now on is another one.
+    let stamp = addons::stamp(&a.id);
     let mut cmd = if official {
         let mut cmd = Command::new(std::env::current_exe().map_err(failed)?);
         cmd.args(["--addon", &a.id]);
@@ -457,7 +466,7 @@ fn spawn(a: &Addon) -> Result<Running, Fault> {
             }
         });
     }
-    Ok(Running::Process { child, job, isolated, stamp: if official { addons::stamp(&a.id) } else { 0 } })
+    Ok(Running::Process { child, job, isolated, stamp })
 }
 
 fn said(now: Said) {
@@ -616,6 +625,7 @@ fn untouched(id: &str) -> bool {
 
 /// The thread that keeps the running programs in step with the switches.
 pub(super) fn start() {
+    addon_devices::start();
     look_at_attach();
     shortcuts();
     {
@@ -651,7 +661,7 @@ pub(super) fn start() {
             running.retain(|id, r| {
                 let official = addons::OFFICIAL.iter().any(|o| o.id == id);
                 // Isolation switched: stopped here, started again the other way.
-                let wanted = want.iter().any(|a| &a.id == id) && (!official || (addons::isolated(id) == r.isolated() && addons::stamp(id) == r.stamp()));
+                let wanted = want.iter().any(|a| &a.id == id) && addons::stamp(id) == r.stamp() && (!official || addons::isolated(id) == r.isolated());
                 let end = r.ended();
                 let alive = end.is_none();
                 if let Some(how) = end.filter(|_| wanted) {
@@ -669,10 +679,12 @@ pub(super) fn start() {
                 if !wanted || !alive {
                     said(Said { id: id.clone(), ..Default::default() });
                     drawn::gone(id);
+                    addon_devices::gone(id);
                     inputs().retain(|i| &i.0 != id);
                 }
                 wanted && alive
             });
+            addon_devices::look_for_removed();
             // Half a minute without trouble: what was wrong is over.
             for id in running.keys().filter(|id| since.get(*id).is_some_and(|t| (30..35).contains(&t.elapsed().as_secs()))) {
                 addons::journal::set_fault(id, None);
